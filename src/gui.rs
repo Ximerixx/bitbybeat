@@ -133,7 +133,7 @@ impl App {
         }
     }
 
-    fn try_autosave(&mut self, dt: f32) {
+    fn try_autosave(&mut self) {
         if !self.preset_dirty() {
             return;
         }
@@ -141,14 +141,14 @@ impl App {
             return;
         }
         let path = autosave_path(&self.preset_path);
-        self.cfg_edit.osc.normalize_known(OSC_CHANNEL_LIST);
-        if let Err(e) = self.cfg_edit.save_ron(path.to_string_lossy().as_ref()) {
+        let mut snap = self.cfg_edit.clone();
+        snap.osc.normalize_known(OSC_CHANNEL_LIST);
+        if let Err(e) = snap.save_ron(path.to_string_lossy().as_ref()) {
             diag::warn("app", format!("autosave: {e}"));
         } else {
             diag::info("app", format!("autosave -> {}", path.display()));
             self.autosave_timer = Instant::now();
         }
-        let _ = dt;
     }
 
     fn handle_undo_input(&mut self, ctx: &egui::Context) {
@@ -158,18 +158,20 @@ impl App {
         if ctx.input(|i| i.pointer.any_released()) {
             self.undo.on_pointer_released(&self.cfg_edit);
         }
-        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Z)) {
-            if let Some(prev) = self.undo.undo(&self.cfg_edit) {
-                self.cfg_edit = prev;
-                self.sync_host_edit();
-                self.commit_config_only();
+        if !ctx.wants_keyboard_input() {
+            if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Z)) {
+                if let Some(prev) = self.undo.undo(&self.cfg_edit) {
+                    self.cfg_edit = prev;
+                    self.sync_host_edit();
+                    self.commit_config_only();
+                }
             }
-        }
-        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Y)) {
-            if let Some(next) = self.undo.redo(&self.cfg_edit) {
-                self.cfg_edit = next;
-                self.sync_host_edit();
-                self.commit_config_only();
+            if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Y)) {
+                if let Some(next) = self.undo.redo(&self.cfg_edit) {
+                    self.cfg_edit = next;
+                    self.sync_host_edit();
+                    self.commit_config_only();
+                }
             }
         }
     }
@@ -413,17 +415,16 @@ impl eframe::App for App {
         // Перерисовка привязана к темпу данных, а не к частоте монитора: на 144-герцовом
         // экране лишние кадры рисуют те же значения. В фоне окно не читают — там хватает
         // редкого обновления, чтобы приложение не занимало ядро впустую во время шоу.
-        let visible = ctx.input(|i| {
+        let (focused, minimized) = ctx.input(|i| {
             let vp = i.viewport();
-            vp.focused.unwrap_or(true) || !vp.minimized.unwrap_or(false)
+            (vp.focused, vp.minimized)
         });
-        let fps = self.cfg_edit.gui_rate_hz.clamp(5.0, 240.0);
-        let period = if visible { 1.0 / fps } else { 1.0 / 4.0 };
+        let period = repaint_period_s(focused, minimized, self.cfg_edit.gui_rate_hz);
         ctx.request_repaint_after(std::time::Duration::from_secs_f32(period));
 
         let shared = self.shared.clone();
         self.handle_undo_input(ctx);
-        self.try_autosave(ctx.input(|i| i.stable_dt));
+        self.try_autosave();
 
         if let Some(msg) = shared.logs.take_osc_error_dialog() {
             self.osc_error_dialog = Some(msg);
@@ -1083,6 +1084,16 @@ impl eframe::App for App {
     }
 }
 
+fn repaint_period_s(focused: Option<bool>, minimized: Option<bool>, gui_rate_hz: f32) -> f32 {
+    let active = focused.unwrap_or(true) && !minimized.unwrap_or(false);
+    if active {
+        let hz = if gui_rate_hz.is_finite() { gui_rate_hz } else { 30.0 };
+        1.0 / hz.clamp(5.0, 240.0)
+    } else {
+        1.0 / 4.0
+    }
+}
+
 fn band_columns(bands_len: usize) -> Option<usize> {
     (bands_len > 0).then_some(bands_len)
 }
@@ -1122,5 +1133,25 @@ mod tests {
         assert_eq!(band_columns(5), Some(5));
         let g5: Vec<f32> = (0..5).map(|i| band_live_gain(&live, i)).collect();
         assert_eq!(g5, vec![1.2, 2.3, 3.4, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn repaint_period_throttles_background_and_minimized_windows() {
+        // Активное не свёрнутое окно — работает на gui_rate_hz.
+        assert!((repaint_period_s(Some(true), Some(false), 30.0) - 1.0 / 30.0).abs() < 1e-6);
+        // Неизвестные флаги трактуются как активное окно.
+        assert!((repaint_period_s(None, None, 60.0) - 1.0 / 60.0).abs() < 1e-6);
+
+        // В фоне (перекрыто другим окном) — падает до 4 Гц.
+        assert!((repaint_period_s(Some(false), Some(false), 60.0) - 0.25).abs() < 1e-6);
+        // Wayland часто отдаёт minimized = None при потере фокуса — тоже должно троттлить до 4 Гц!
+        assert!((repaint_period_s(Some(false), None, 60.0) - 0.25).abs() < 1e-6);
+        // Свёрнутое окно — 4 Гц даже если focused = Some(true) или None.
+        assert!((repaint_period_s(Some(true), Some(true), 60.0) - 0.25).abs() < 1e-6);
+        assert!((repaint_period_s(None, Some(true), 60.0) - 0.25).abs() < 1e-6);
+
+        // Зажим частоты в 5..=240 Гц.
+        assert!((repaint_period_s(Some(true), Some(false), 1.0) - 1.0 / 5.0).abs() < 1e-6);
+        assert!((repaint_period_s(Some(true), Some(false), 500.0) - 1.0 / 240.0).abs() < 1e-6);
     }
 }
