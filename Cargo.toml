@@ -37,4 +37,8 @@ file-input = []
 
 [profile.release]
 opt-level = 3
-lto = "thin"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+# panic = "unwind" оставляем намеренно: engine::spawn использует catch_unwind,
+# а юнит-тесты проверяют восстановление после poisoned lock.
