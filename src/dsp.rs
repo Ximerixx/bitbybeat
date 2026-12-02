@@ -129,25 +129,38 @@ pub fn rms_power(block: &[f32]) -> f32 {
     (sum / block.len() as f32).sqrt()
 }
 
+const SMOOTH_MAX_WIDTH_S: f32 = 30.0;
+const SMOOTH_MAX_LEN: usize = 16_384;
+
 /// Скользящее среднее окном `width` секунд — как TD Filter CHOP (boxcar), а не one-pole.
 /// Даёт корректную форму атаки/спада огибающих.
 #[derive(Clone, Default)]
 pub struct SmoothFilter {
     buf: VecDeque<f32>,
-    sum: f32,
+    sum: f64,
 }
 impl SmoothFilter {
     #[inline]
     pub fn process(&mut self, x: f32, width_s: f32, dt: f32) -> f32 {
-        let target_len = ((width_s / dt).round() as usize).max(1);
+        let width = if width_s.is_finite() {
+            width_s.clamp(0.0, SMOOTH_MAX_WIDTH_S)
+        } else {
+            0.0
+        };
+        let step_dt = if dt.is_finite() { dt.max(1e-6) } else { 1.0 / 120.0 };
+        let target_len = ((width / step_dt).round() as usize).clamp(1, SMOOTH_MAX_LEN);
         self.buf.push_back(x);
-        self.sum += x;
+        self.sum += x as f64;
         while self.buf.len() > target_len {
             if let Some(old) = self.buf.pop_front() {
-                self.sum -= old;
+                self.sum -= old as f64;
             }
         }
-        self.sum / self.buf.len() as f32
+        if self.buf.is_empty() {
+            self.sum = 0.0;
+            return 0.0;
+        }
+        (self.sum / self.buf.len() as f64) as f32
     }
 }
 
@@ -222,21 +235,6 @@ impl BandProcessor {
         self.last_out = out;
         (pre, out)
     }
-
-    /// Прогнать блок аудио (legacy / тесты); engine использует `BandBank::process_frame`.
-    #[allow(dead_code)]
-    pub fn process_block(&mut self, mono: &[f32], cfg: &BandCfg, dt: f32) -> (f32, f32) {
-        if !cfg.active {
-            return self.finish_tick(0.0, cfg, dt);
-        }
-        let mut acc = 0.0f32;
-        for &x in mono {
-            let f = self.filter_sample(x);
-            acc += f * f;
-        }
-        let rms = if mono.is_empty() { 0.0 } else { (acc / mono.len() as f32).sqrt() };
-        self.finish_tick(rms, cfg, dt)
-    }
 }
 
 /// FFT-спектр + центроид (md_plans/03).
@@ -308,5 +306,56 @@ impl Spectrum {
         self.flux = flux / (self.mags.len() as f32).max(1.0);
         self.energy = den;
         self.centroid_bins = if den > 1e-9 { num / den } else { 0.0 };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn smooth_filter_clamps_negative_and_huge_width() {
+        let mut f = SmoothFilter::default();
+        // Отрицательное и NaN окно зажимаются в 1 сэмпл — без паники.
+        assert_eq!(f.process(0.75, -5.0, 1.0 / 120.0), 0.75);
+        assert_eq!(f.buf.len(), 1);
+        assert_eq!(f.process(0.25, f32::NAN, 1.0 / 120.0), 0.25);
+        assert_eq!(f.buf.len(), 1);
+
+        // Гигантский width_s и маленький dt ограничиваются <= 16_384 без OOM.
+        for i in 0..17_000 {
+            let out = f.process(1.0, 1_000_000.0, 1.0 / 1000.0);
+            assert!(out.is_finite(), "non-finite at step {i}");
+        }
+        assert!(f.buf.len() <= SMOOTH_MAX_LEN);
+        assert_eq!(f.buf.len(), SMOOTH_MAX_LEN);
+    }
+
+    #[test]
+    fn smooth_filter_converges_to_zero_without_drift_after_huge_impulse() {
+        let mut f = SmoothFilter::default();
+        let dt = 0.05; // при width_s = 0.5 -> окно 10 сэмплов
+        let width_s = 0.5;
+
+        // В старом f32-аккумуляторе (1e7 + 0.1) теряло 0.1 и оставляло дрейф после обнуления.
+        f.process(1e7, width_s, dt);
+        for _ in 0..9 {
+            f.process(0.1, width_s, dt);
+        }
+        let mut out = 1.0;
+        for _ in 0..10 {
+            out = f.process(0.0, width_s, dt);
+        }
+        assert!(out.abs() < 1e-9, "остался дрейф после импульса: {out}");
+        assert!(f.sum.abs() < 1e-7, "дрейф внутренней суммы: {}", f.sum);
+
+        // Одиночный огромный импульс, вытесненный нулями, даёт ровно 0.0.
+        let mut f2 = SmoothFilter::default();
+        f2.process(1e20, width_s, dt);
+        for _ in 0..10 {
+            out = f2.process(0.0, width_s, dt);
+        }
+        assert_eq!(out, 0.0);
+        assert_eq!(f2.sum, 0.0);
     }
 }
