@@ -496,11 +496,12 @@ fn osc_channels_window(app: &mut App, ctx: &egui::Context) {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if ctx.input(|i| i.viewport().close_requested()) {
-            if self.preset_dirty() && !self.allow_exit_dirty {
-                self.close_dialog = Some(CloseDialog::Ask);
-                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            }
+        if ctx.input(|i| i.viewport().close_requested())
+            && self.preset_dirty()
+            && !self.allow_exit_dirty
+        {
+            self.close_dialog = Some(CloseDialog::Ask);
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
 
         // Перерисовка привязана к темпу данных, а не к частоте монитора: на 144-герцовом

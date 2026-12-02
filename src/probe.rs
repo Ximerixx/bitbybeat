@@ -135,7 +135,7 @@ fn live(id: ProbeId, m: &Metrics, cfg: &Config) -> (f32, f32) {
     }
 }
 
-fn series_in<'a>(id: ProbeId, h: &'a ProbeHistory) -> &'a VecDeque<f32> {
+fn series_in(id: ProbeId, h: &ProbeHistory) -> &VecDeque<f32> {
     match id {
         ProbeId::InputGain | ProbeId::DspRms | ProbeId::Corr => &h.input_rms,
         ProbeId::Lag => &h.input_rms,
@@ -705,11 +705,7 @@ mod tests {
     use super::*;
 
     fn metrics_frame(id: u64, centroid: f32, fms: f32) -> Metrics {
-        let mut m = Metrics::default();
-        m.compute_frame_id = id;
-        m.centroid = centroid;
-        m.fms = fms;
-        m
+        Metrics { compute_frame_id: id, centroid, fms, ..Default::default() }
     }
 
     #[test]
