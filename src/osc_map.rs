@@ -50,20 +50,10 @@ pub struct TriggerPulse {
     pub frame_id: u64,
 }
 
-/// Тип OSC-канала: триггерные не шлём при ~0 (чтобы не затирать приёмник).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OscChannelKind {
-    Continuous,
-    Trigger,
-}
-
 #[derive(Clone, Debug)]
 pub struct OscChannel {
     pub address: String,
     pub value: f32,
-    /// Семантика канала (триггер vs непрерывный); фильтр нулей снят под QLC+.
-    #[allow(dead_code)]
-    pub kind: OscChannelKind,
 }
 
 /// Снимок для OSC-потока.
@@ -95,21 +85,21 @@ pub fn is_trigger_address(addr: &str) -> bool {
 /// Собрать OSC-снимок из кадра анализа.
 pub fn build_snapshot(frame: &AnalysisFrame, cfg: &Config, prev_triggers: &mut TriggerState) -> OscSnapshot {
     let mut channels = vec![
-        OscChannel { address: "low".into(), value: frame.levels[0], kind: OscChannelKind::Continuous },
-        OscChannel { address: "mid".into(), value: frame.levels[1], kind: OscChannelKind::Continuous },
-        OscChannel { address: "high".into(), value: frame.levels[2], kind: OscChannelKind::Continuous },
-        OscChannel { address: "spectralCentroid".into(), value: frame.centroid, kind: OscChannelKind::Continuous },
-        OscChannel { address: "fmsd".into(), value: frame.fms, kind: OscChannelKind::Continuous },
-        OscChannel { address: "smsd".into(), value: frame.sms, kind: OscChannelKind::Continuous },
-        OscChannel { address: "beatPhase".into(), value: frame.beat_phase, kind: OscChannelKind::Continuous },
-        OscChannel { address: "kick".into(), value: frame.kick.1, kind: OscChannelKind::Trigger },
-        OscChannel { address: "snare".into(), value: frame.snare.1, kind: OscChannelKind::Trigger },
-        OscChannel { address: "rythm".into(), value: frame.rythm.1, kind: OscChannelKind::Trigger },
+        OscChannel { address: "low".into(), value: frame.levels[0] },
+        OscChannel { address: "mid".into(), value: frame.levels[1] },
+        OscChannel { address: "high".into(), value: frame.levels[2] },
+        OscChannel { address: "spectralCentroid".into(), value: frame.centroid },
+        OscChannel { address: "fmsd".into(), value: frame.fms },
+        OscChannel { address: "smsd".into(), value: frame.sms },
+        OscChannel { address: "beatPhase".into(), value: frame.beat_phase },
     ];
 
     let mut pulses = Vec::new();
 
-    let trig_channels: [(&str, f32); 6] = [
+    let trig_channels: [(&str, f32); 9] = [
+        ("kick", frame.kick.1),
+        ("snare", frame.snare.1),
+        ("rythm", frame.rythm.1),
         ("trigger4k", frame.triggers_kick.0),
         ("trigger8k", frame.triggers_kick.1),
         ("trigger16k", frame.triggers_kick.2),
@@ -123,7 +113,6 @@ pub fn build_snapshot(frame: &AnalysisFrame, cfg: &Config, prev_triggers: &mut T
         channels.push(OscChannel {
             address: addr.into(),
             value: val,
-            kind: OscChannelKind::Trigger,
         });
         if edge {
             pulses.push(TriggerPulse {
@@ -138,7 +127,6 @@ pub fn build_snapshot(frame: &AnalysisFrame, cfg: &Config, prev_triggers: &mut T
         channels.push(OscChannel {
             address: "dsprms".into(),
             value: frame.dsp_rms,
-            kind: OscChannelKind::Continuous,
         });
     }
 
@@ -221,13 +209,49 @@ mod tests {
     }
 
     #[test]
+    fn kick_snare_rythm_pulses_on_rising_edge_only() {
+        let mut st = TriggerState::default();
+        let cfg = Config::default();
+
+        // Первый кадр с фронтами на kick, snare, rythm.
+        let f1 = AnalysisFrame {
+            frame_id: 1,
+            kick: (1.0, 1.0),
+            snare: (1.0, 1.0),
+            rythm: (1.0, 1.0),
+            ..AnalysisFrame::default()
+        };
+        let s1 = build_snapshot(&f1, &cfg, &mut st);
+        assert_eq!(s1.pulses.iter().filter(|p| p.address == "kick").count(), 1);
+        assert_eq!(s1.pulses.iter().filter(|p| p.address == "snare").count(), 1);
+        assert_eq!(s1.pulses.iter().filter(|p| p.address == "rythm").count(), 1);
+
+        // Удержание уровня (trigger_hold) не должно порождать повторный импульс.
+        let mut f2 = f1.clone();
+        f2.frame_id = 2;
+        let s2 = build_snapshot(&f2, &cfg, &mut st);
+        assert!(s2.pulses.is_empty());
+
+        // Спад -> новый фронт снова порождает по одному импульсу.
+        let f3 = AnalysisFrame { frame_id: 3, ..AnalysisFrame::default() };
+        let s3 = build_snapshot(&f3, &cfg, &mut st);
+        assert!(s3.pulses.is_empty());
+
+        let mut f4 = f1;
+        f4.frame_id = 4;
+        let s4 = build_snapshot(&f4, &cfg, &mut st);
+        assert_eq!(s4.pulses.iter().filter(|p| p.address == "kick").count(), 1);
+        assert_eq!(s4.pulses.iter().filter(|p| p.address == "snare").count(), 1);
+        assert_eq!(s4.pulses.iter().filter(|p| p.address == "rythm").count(), 1);
+    }
+
+    #[test]
     fn clip_low_at_zero() {
         let mut osc = OscCfg::default();
         osc.clip_levels_at_zero = true;
         let ch = [OscChannel {
             address: "low".into(),
             value: -0.4,
-            kind: OscChannelKind::Continuous,
         }];
         let out = channels_for_send(&ch, &osc);
         assert_eq!(out[0].1, 0.0);
@@ -240,7 +264,6 @@ mod tests {
         let ch = [OscChannel {
             address: "low".into(),
             value: 1.0,
-            kind: OscChannelKind::Continuous,
         }];
         assert!(channels_for_send(&ch, &osc).is_empty());
     }

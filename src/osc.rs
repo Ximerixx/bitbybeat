@@ -305,7 +305,7 @@ fn run(shared: Arc<Shared>) {
 mod tests {
     use super::*;
     use crate::config::Config;
-    use crate::osc_map::{OscChannel, OscChannelKind};
+    use crate::osc_map::OscChannel;
 
     fn pulse(address: &'static str, phase: f32, frame_id: u64) -> TriggerPulse {
         TriggerPulse { address, phase, frame_id }
@@ -363,7 +363,6 @@ mod tests {
             channels: vec![OscChannel {
                 address: "low".into(),
                 value: 0.5,
-                kind: OscChannelKind::Continuous,
             }],
             pulses: Vec::new(),
         }
