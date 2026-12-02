@@ -167,12 +167,7 @@ fn run(shared: Arc<Shared>) {
         };
         let ring_fill = ring_occupied as f32 / RING_CAP as f32;
 
-        if cfg.compressor.enabled {
-            apply_compressor(&mut frame, &cfg.compressor.cfg);
-        }
-        apply_input_gain(&mut frame, &cfg.input_gain);
-        let dsp_signal_rms = rms_power(&frame);
-        let input_rms = dsp_signal_rms;
+        let (raw_input_rms, input_rms) = preprocess_input_frame(&mut frame, &cfg);
 
         let ctl = controller.step(input_rms, &cfg.control, dt);
 
@@ -258,6 +253,7 @@ fn run(shared: Arc<Shared>) {
         let mut metrics = Metrics::default();
         metrics.device_name = audio.as_ref().map(|a| a.device_name.clone()).unwrap_or_else(|| "-".into());
         metrics.sample_rate = sample_rate;
+        metrics.raw_input_rms = raw_input_rms;
         metrics.input_rms = input_rms;
         metrics.band_levels = levels;
         metrics.band_rms = brms;
@@ -346,6 +342,16 @@ fn apply_compressor(frame: &mut [f32], cfg: &crate::config::CompressorCfg) {
     }
 }
 
+fn preprocess_input_frame(frame: &mut [f32], cfg: &crate::config::Config) -> (f32, f32) {
+    if cfg.compressor.enabled {
+        apply_compressor(frame, &cfg.compressor.cfg);
+    }
+    let raw_input_rms = rms_power(frame);
+    apply_input_gain(frame, &cfg.input_gain);
+    let input_rms = rms_power(frame);
+    (raw_input_rms, input_rms)
+}
+
 fn apply_input_gain(frame: &mut [f32], g: &crate::config::GainCfg) {
     for s in frame.iter_mut() {
         *s = g.apply(*s);
@@ -428,5 +434,16 @@ mod tests {
             0.5 * (0.5f32 / thr).powf(1.0 / cfg.ratio - 1.0) * makeup
         };
         assert!((frame[0] - expected).abs() < 1e-3, "got {}, want {expected}", frame[0]);
+    }
+
+    #[test]
+    fn raw_input_rms_is_measured_before_input_gain() {
+        let mut cfg = Config::default();
+        cfg.compressor.enabled = false;
+        cfg.input_gain = crate::config::GainCfg::new(0.0, 4.0, 0.0);
+        let mut frame = [0.25f32; 16];
+        let (raw_rms, gained_rms) = preprocess_input_frame(&mut frame, &cfg);
+        assert!((raw_rms - 0.25).abs() < 1e-6);
+        assert!((gained_rms - 1.0).abs() < 1e-6);
     }
 }

@@ -52,6 +52,7 @@ pub const SPECTRUM_DRAW_BINS: usize = 256;
 pub struct Metrics {
     pub device_name: String,
     pub sample_rate: f32,
+    pub raw_input_rms: f32,
     pub input_rms: f32,
     pub band_levels: [f32; 3],
     pub band_rms: [f32; 3],
@@ -99,6 +100,7 @@ impl Default for Metrics {
         Self {
             device_name: String::new(),
             sample_rate: 0.0,
+            raw_input_rms: 0.0,
             input_rms: 0.0,
             band_levels: [0.0; 3],
             band_rms: [0.0; 3],
@@ -141,6 +143,7 @@ impl Metrics {
     pub fn copy_from(&self, dst: &mut Metrics) {
         dst.device_name.clone_from(&self.device_name);
         dst.sample_rate = self.sample_rate;
+        dst.raw_input_rms = self.raw_input_rms;
         dst.input_rms = self.input_rms;
         dst.band_levels = self.band_levels;
         dst.band_rms = self.band_rms;
@@ -237,6 +240,7 @@ impl MetricsDoubleBuffer {
     pub fn record_osc_ok(&self, seq: u64) {
         self.osc_send_ok.fetch_add(1, Ordering::Relaxed);
         self.osc_bundle_seq.store(seq, Ordering::Relaxed);
+        *lock_or_recover(&self.osc_last_error, "osc_last_error") = None;
     }
 
     pub fn record_osc_err(&self, msg: String) {
@@ -480,6 +484,37 @@ mod tests {
         buf.copy_latest(&mut dst);
         assert_eq!(dst.osc_last_error.as_deref(), Some("send failed"));
         assert_eq!(dst.osc_send_err, 1);
+    }
+
+    #[test]
+    fn osc_ok_clears_previous_osc_last_error() {
+        let buf = MetricsDoubleBuffer::new();
+        buf.record_osc_err("connection refused".into());
+        let mut dst = Metrics::default();
+        buf.copy_latest(&mut dst);
+        assert_eq!(dst.osc_last_error.as_deref(), Some("connection refused"));
+
+        buf.record_osc_ok(42);
+        buf.copy_latest(&mut dst);
+        assert_eq!(dst.osc_last_error, None);
+        assert_eq!(dst.osc_send_ok, 1);
+        assert_eq!(dst.osc_send_err, 1);
+        assert_eq!(dst.osc_bundle_seq, 42);
+    }
+
+    #[test]
+    fn metrics_publishes_and_copies_raw_input_rms() {
+        let buf = MetricsDoubleBuffer::new();
+        let mut m = Metrics::default();
+        assert_eq!(m.raw_input_rms, 0.0);
+        m.raw_input_rms = 0.25;
+        m.input_rms = 0.75;
+        buf.publish(m);
+
+        let mut dst = Metrics::default();
+        buf.copy_latest(&mut dst);
+        assert_eq!(dst.raw_input_rms, 0.25);
+        assert_eq!(dst.input_rms, 0.75);
     }
 
     #[test]
