@@ -22,12 +22,14 @@ pub struct App {
     cfg_edit: crate::config::Config,
     /// Последний сохранённый на диск (или загруженный) пресет.
     saved_baseline: crate::config::Config,
-    config_dirty: bool,
+    /// Последний конфиг, отправленный в `shared.config`.
+    last_committed: crate::config::Config,
     audio_applied: AudioInputKey,
     undo: UndoStack,
     devices: Vec<audio::DeviceInfo>,
     pulse_sources: Vec<audio::PulseSource>,
     preset_path: String,
+    host_edit: String,
     status: String,
     sig_win: [bool; 3],
     show_console: bool,
@@ -54,17 +56,20 @@ impl App {
     pub fn new(shared: Arc<Shared>) -> Self {
         let cfg_edit = shared.config.load().as_ref().clone();
         let saved_baseline = cfg_edit.clone();
+        let last_committed = cfg_edit.clone();
+        let host_edit = cfg_edit.osc.host.clone();
         let audio_applied = AudioInputKey::from(&cfg_edit.input);
         Self {
             shared,
             cfg_edit,
             saved_baseline,
-            config_dirty: false,
+            last_committed,
             audio_applied,
             undo: UndoStack::new(),
             devices: audio::list_input_devices(),
             pulse_sources: audio::list_pulse_sources(),
             preset_path: "preset.ron".into(),
+            host_edit,
             status: String::new(),
             sig_win: [false; 3],
             show_console: false,
@@ -95,23 +100,21 @@ impl App {
         AudioInputKey::from(&self.cfg_edit.input) != self.audio_applied
     }
 
-    fn mark_dirty(&mut self) {
-        self.config_dirty = true;
+    fn sync_host_edit(&mut self) {
+        self.host_edit.clone_from(&self.cfg_edit.osc.host);
     }
 
-    fn commit_config(&mut self) {
-        if self.config_dirty {
-            self.shared.config.store(self.cfg_edit.clone());
-            let v = self.shared.config.version();
-            diag::debug("app", format!("config committed v{v}"));
-            self.config_dirty = false;
-        }
+    fn commit_config_only(&mut self) {
+        self.shared.config.store(self.cfg_edit.clone());
+        self.last_committed = self.cfg_edit.clone();
+        let v = self.shared.config.version();
+        diag::debug("app", format!("config committed v{v}"));
     }
 
     fn apply_audio_restart(&mut self) {
         self.audio_applied = AudioInputKey::from(&self.cfg_edit.input);
+        self.commit_config_only();
         self.shared.restart_audio.store(true, Ordering::Release);
-        self.mark_dirty();
     }
 
     fn mark_saved_baseline(&mut self) {
@@ -120,6 +123,7 @@ impl App {
 
     fn save_preset_file(&mut self) -> String {
         self.cfg_edit.osc.normalize_known(OSC_CHANNEL_LIST);
+        self.commit_config_only();
         match self.cfg_edit.save_ron(&self.preset_path) {
             Ok(_) => {
                 self.mark_saved_baseline();
@@ -152,20 +156,20 @@ impl App {
             self.undo.on_pointer_pressed(&self.cfg_edit);
         }
         if ctx.input(|i| i.pointer.any_released()) {
-            if self.undo.on_pointer_released(&self.cfg_edit) {
-                self.mark_dirty();
-            }
+            self.undo.on_pointer_released(&self.cfg_edit);
         }
         if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Z)) {
             if let Some(prev) = self.undo.undo(&self.cfg_edit) {
                 self.cfg_edit = prev;
-                self.mark_dirty();
+                self.sync_host_edit();
+                self.commit_config_only();
             }
         }
         if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Y)) {
             if let Some(next) = self.undo.redo(&self.cfg_edit) {
                 self.cfg_edit = next;
-                self.mark_dirty();
+                self.sync_host_edit();
+                self.commit_config_only();
             }
         }
     }
@@ -344,7 +348,6 @@ fn console_window(app: &mut App, ctx: &egui::Context) {
 
 fn osc_channels_window(app: &mut App, ctx: &egui::Context) {
     let mut open = app.show_osc_channels;
-    let mut dirty = false;
     let mut do_save = false;
     let enabled_n = OSC_CHANNEL_LIST
         .iter()
@@ -369,17 +372,14 @@ fn osc_channels_window(app: &mut App, ctx: &egui::Context) {
                     for (addr, _) in OSC_CHANNEL_LIST {
                         app.cfg_edit.osc.set_sends(addr, true);
                     }
-                    dirty = true;
                 }
                 if ui.button("все выкл").clicked() {
                     for (addr, _) in OSC_CHANNEL_LIST {
                         app.cfg_edit.osc.set_sends(addr, false);
                     }
-                    dirty = true;
                 }
                 if ui.button("сохранить пресет").clicked() {
                     do_save = true;
-                    dirty = true;
                 }
             });
             ui.separator();
@@ -389,7 +389,6 @@ fn osc_channels_window(app: &mut App, ctx: &egui::Context) {
                     ui.horizontal(|ui| {
                         if ui.checkbox(&mut on, format!("/{addr}")).changed() {
                             app.cfg_edit.osc.set_sends(addr, on);
-                            dirty = true;
                         }
                         ui.weak(*hint);
                     });
@@ -399,9 +398,6 @@ fn osc_channels_window(app: &mut App, ctx: &egui::Context) {
     app.show_osc_channels = open;
     if do_save {
         app.status = app.save_preset_file();
-    }
-    if dirty {
-        app.mark_dirty();
     }
 }
 
@@ -519,13 +515,15 @@ impl eframe::App for App {
                 if ui.add_enabled(self.undo.can_undo(), egui::Button::new("undo")).clicked() {
                     if let Some(prev) = self.undo.undo(&self.cfg_edit) {
                         self.cfg_edit = prev;
-                        self.mark_dirty();
+                        self.sync_host_edit();
+                        self.commit_config_only();
                     }
                 }
                 if ui.add_enabled(self.undo.can_redo(), egui::Button::new("redo")).clicked() {
                     if let Some(next) = self.undo.redo(&self.cfg_edit) {
                         self.cfg_edit = next;
-                        self.mark_dirty();
+                        self.sync_host_edit();
+                        self.commit_config_only();
                     }
                 }
                 ui.separator();
@@ -564,7 +562,6 @@ impl eframe::App for App {
         // ─── Левая панель: вход + пресеты ───
         egui::SidePanel::left("left").resizable(true).default_width(320.0).show(ctx, |ui| {
             ui.heading("Вход / Источник");
-            let mut panel_dirty = false;
             let mut do_restart = false;
             let mut open_osc_channels = false;
             let audio_pending = self.audio_pending();
@@ -583,11 +580,9 @@ impl eframe::App for App {
             if pm.changed() && cfg.input.prefer_monitor {
                 if let Some(mon) = self.pulse_sources.iter().find(|s| s.is_monitor) {
                     cfg.input.pulse_source = Some(mon.name.clone());
-                    panel_dirty = true;
                 } else if audio::loopback_supported() {
                     cfg.input.pulse_source = None;
                     cfg.input.device = Some(audio::LOOPBACK_PREFIX.to_string());
-                    panel_dirty = true;
                 }
             }
 
@@ -693,7 +688,6 @@ impl eframe::App for App {
                 }
                 if restart_button(ui, audio_pending).clicked() {
                     do_restart = true;
-                    panel_dirty = true;
                 }
             });
 
@@ -721,105 +715,73 @@ impl eframe::App for App {
                 ui.add(egui::Slider::new(&mut c.makeup_db, -12.0..=24.0).text("компенсация, дБ"))
                     .on_hover_text("громкость после сжатия, чтобы уровень не просел");
             }
-            if probe::mapper_ui(
+            let _ = probe::mapper_ui(
                 ui,
                 "Гейн входа (до DSP)",
                 "после компрессора, до полос/спектра/адаптива. Те же до + / x / после +. Дефолт x1, сигнал не трогает.",
                 &mut cfg.input_gain,
                 ProbeId::InputGain,
                 &mut probe_hit,
-            ) {
-                panel_dirty = true;
-            }
+            );
             ui.checkbox(&mut cfg.dsp_rmspower, "считать /dsprms")
                 .on_hover_text("отдельный канал OSC: RMS всего кадра после компрессора и входного гейна. На полосы и детекторы не влияет");
-            if probe::mapper_ui(
+            let _ = probe::mapper_ui(
                 ui,
                 "Громкость для /dsprms",
                 "вход: RMS всего кадра -> этот маппер -> OSC /dsprms. Полосы, kick/snare и адаптив сюда не смотрят.",
                 &mut cfg.dsp_gain,
                 ProbeId::DspRms,
                 &mut probe_hit,
-            ) {
-                panel_dirty = true;
-            }
+            );
 
             ui.separator();
-            if probe::spectral_ui(ui, cfg, &m, &mut probe_hit) {
-                panel_dirty = true;
-            }
+            let _ = probe::spectral_ui(ui, cfg, &m, &mut probe_hit);
 
             ui.separator();
             ui.heading("OSC");
-            if ui.checkbox(&mut cfg.osc.enabled, "включён").changed() {
-                panel_dirty = true;
-            }
+            ui.checkbox(&mut cfg.osc.enabled, "включён");
             ui.horizontal(|ui| {
                 ui.label("транспорт");
                 if ui.selectable_label(cfg.osc.transport == OscTransport::Udp, "UDP").clicked() {
                     cfg.osc.transport = OscTransport::Udp;
-                    panel_dirty = true;
                 }
                 if ui.selectable_label(cfg.osc.transport == OscTransport::Tcp, "TCP").clicked() {
                     cfg.osc.transport = OscTransport::Tcp;
-                    panel_dirty = true;
                 }
             });
             ui.horizontal(|ui| {
                 ui.label("host");
-                if ui.text_edit_singleline(&mut cfg.osc.host).changed() {
-                    panel_dirty = true;
+                let r = ui.text_edit_singleline(&mut self.host_edit);
+                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if r.lost_focus() || enter {
+                    let next = self.host_edit.trim();
+                    if !next.is_empty() && next != cfg.osc.host {
+                        cfg.osc.host = next.to_string();
+                    }
+                    self.host_edit.clone_from(&cfg.osc.host);
                 }
             });
-            if ui.add(egui::DragValue::new(&mut cfg.osc.port).prefix("port ")).changed() {
-                panel_dirty = true;
-            }
-            if ui.checkbox(&mut cfg.osc.bundle, "bundle").changed() {
-                panel_dirty = true;
-            }
-            if ui.checkbox(&mut cfg.osc.bundle_meta, "meta: bundleSeq / bundleTime / bundleFrame")
-                .on_hover_text("счётчик и таймстамп в каждом bundle - приёмник выбирает новее по bundleSeq")
-                .changed()
-            {
-                panel_dirty = true;
-            }
-            if ui.checkbox(&mut cfg.osc.clip_levels_at_zero, "low/mid/high >= 0 на OSC")
-                .on_hover_text("при отправке: отрицательные low/mid/high обрезаются до 0; внутри приложения значения без изменений")
-                .changed()
-            {
-                panel_dirty = true;
-            }
+            ui.add(egui::DragValue::new(&mut cfg.osc.port).prefix("port "));
+            ui.checkbox(&mut cfg.osc.bundle, "bundle");
+            ui.checkbox(&mut cfg.osc.bundle_meta, "meta: bundleSeq / bundleTime / bundleFrame")
+                .on_hover_text("счётчик и таймстамп в каждом bundle - приёмник выбирает новее по bundleSeq");
+            ui.checkbox(&mut cfg.osc.clip_levels_at_zero, "low/mid/high >= 0 на OSC")
+                .on_hover_text("при отправке: отрицательные low/mid/high обрезаются до 0; внутри приложения значения без изменений");
             if ui.button("какие каналы слать...").clicked() {
                 open_osc_channels = true;
             }
             ui.collapsing("фаза / синхронизация", |ui| {
                 let p = &mut cfg.osc.phase;
-                if ui.checkbox(&mut p.sync_timeline, "общая временная шкала (anti-drift)")
-                    .on_hover_text("compute и OSC якорят sleep к одному origin")
-                    .changed()
-                {
-                    panel_dirty = true;
-                }
-                if ui.checkbox(&mut p.quantize_triggers, "квантовать триггеры к фазе")
+                ui.checkbox(&mut p.sync_timeline, "общая временная шкала (anti-drift)")
+                    .on_hover_text("compute и OSC якорят sleep к одному origin");
+                ui.checkbox(&mut p.quantize_triggers, "квантовать триггеры к фазе")
                     .on_hover_text(
                         "Импульсы (kick/snare/trigger*) шлются на ближайшей отметке сетки фазы,\n\
                          а не в момент детекта. Снижает разброс относительно такта,\n\
                          но добавляет задержку до 1 шага сетки. Выкл - минимальная задержка, больше джиттер.",
-                    )
-                    .changed()
-                {
-                    panel_dirty = true;
-                }
-                if ui.add(egui::Slider::new(&mut p.phase_grid, 0.0625..=1.0).text("сетка фазы"))
-                    .changed()
-                {
-                    panel_dirty = true;
-                }
-                if ui.checkbox(&mut p.immediate_triggers, "немедленные импульсы (без очереди)")
-                    .changed()
-                {
-                    panel_dirty = true;
-                }
+                    );
+                ui.add(egui::Slider::new(&mut p.phase_grid, 0.0625..=1.0).text("сетка фазы"));
+                ui.checkbox(&mut p.immediate_triggers, "немедленные импульсы (без очереди)");
             });
 
             }
@@ -844,9 +806,9 @@ impl eframe::App for App {
                             self.cfg_edit = new;
                             self.mark_saved_baseline();
                             self.undo.clear();
+                            self.sync_host_edit();
                             self.status = "загружено".into();
                             self.apply_audio_restart();
-                            panel_dirty = true;
                         }
                         Err(e) => self.status = format!("ошибка: {e}"),
                     }
@@ -860,9 +822,6 @@ impl eframe::App for App {
                 ui.weak(format!("копия: {}", autosave_path(&self.preset_path).display()));
             }
             ui.label(&self.status);
-            if panel_dirty {
-                self.config_dirty = true;
-            }
         });
 
         // ─── Правая панель: метры/спектр ───
@@ -922,24 +881,12 @@ impl eframe::App for App {
                 lamp(ui, "HIGH", (m.band_levels[2] / 1.5).clamp(0.0, 1.0), egui::Color32::from_rgb(200, 120, 255));
                 ui.separator();
                 ui.vertical(|ui| {
-                    if ui.add(egui::Slider::new(&mut self.cfg_edit.compute_rate_hz, 30.0..=480.0).text("анализ, Гц"))
-                        .on_hover_text("как часто считаем полосы и детекторы. Выше - быстрее отклик ламп и hold")
-                        .changed()
-                    {
-                        self.mark_dirty();
-                    }
-                    if ui.add(egui::Slider::new(&mut self.cfg_edit.osc_rate_hz, 1.0..=480.0).text("OSC, Гц"))
-                        .on_hover_text("как часто шлём последний снимок в QLC. Не обязана совпадать с анализом")
-                        .changed()
-                    {
-                        self.mark_dirty();
-                    }
-                    if ui.add(egui::Slider::new(&mut self.cfg_edit.gui_rate_hz, 5.0..=120.0).text("окно, Гц"))
-                        .on_hover_text("частота перерисовки окна. На анализ и OSC не влияет; 60 Гц стоит примерно впятеро больше CPU, чем 30")
-                        .changed()
-                    {
-                        self.mark_dirty();
-                    }
+                    ui.add(egui::Slider::new(&mut self.cfg_edit.compute_rate_hz, 30.0..=480.0).text("анализ, Гц"))
+                        .on_hover_text("как часто считаем полосы и детекторы. Выше - быстрее отклик ламп и hold");
+                    ui.add(egui::Slider::new(&mut self.cfg_edit.osc_rate_hz, 1.0..=480.0).text("OSC, Гц"))
+                        .on_hover_text("как часто шлём последний снимок в QLC. Не обязана совпадать с анализом");
+                    ui.add(egui::Slider::new(&mut self.cfg_edit.gui_rate_hz, 5.0..=120.0).text("окно, Гц"))
+                        .on_hover_text("частота перерисовки окна. На анализ и OSC не влияет; 60 Гц стоит примерно впятеро больше CPU, чем 30");
                 });
             });
         });
@@ -956,41 +903,46 @@ impl eframe::App for App {
                 }
                 let bands = &mut self.cfg_edit.bands;
                 let live_gains = [m.control.low_gain, m.control.mid_gain, m.control.high_gain];
-                ui.columns(bands.len(), |cols| {
-                    for (i, b) in bands.iter_mut().enumerate() {
-                        let ui = &mut cols[i];
-                        let band_r = ui.group(|ui| {
-                            ui.horizontal(|ui| {
-                                ui.checkbox(&mut b.active, "").on_hover_text("выкл - полоса даёт 0, детектор на ней молчит");
-                                ui.strong(&b.name);
-                                probe::lupa_button(ui, ProbeId::Band(i as u8), &mut probe_hit);
-                            });
-                            ui.add(egui::DragValue::new(&mut b.cutoff_hz).speed(1.0).suffix(" Hz"))
-                                .on_hover_text("частота среза фильтра этой полосы");
-                            ui.add(egui::DragValue::new(&mut b.rolloff_db_oct).speed(0.5).prefix("спад "))
-                                .on_hover_text("крутизна фильтра, дБ/октава: круче - меньше соседних частот");
-                            ui.add(egui::DragValue::new(&mut b.resonance).speed(0.01).prefix("Q "))
-                                .on_hover_text("горбик на частоте среза");
-                            ui.add(egui::Slider::new(&mut b.pregain, 0.0..=8.0).text("до порога x"))
-                                .on_hover_text("умножает RMS полосы до вычитания порога. Mid/high обычно выше, чтобы слабый RMS дотягивал");
-                            ui.add(egui::Slider::new(&mut b.threshold, 0.0..=1.0).text("порог тишины"))
-                                .on_hover_text("вычитается из RMS. Ниже порога уровень полосы = 0");
-                            band_gain_ui(ui, &mut b.gain, live_gains[i], control_on);
-                            ui.add(egui::Slider::new(&mut b.add, -1.0..=1.0).text("сдвиг после"))
-                                .on_hover_text("после clamp 0..100, до сглаживания. Отрицательный - /low /mid /high уходят ниже 0. Для QLC есть тумблер clip >= 0.");
-                            if b.add < 0.0 {
-                                ui.colored_label(
-                                    egui::Color32::from_rgb(255, 160, 60),
-                                    format!("add {:+.2}: полоса может быть < 0", b.add),
-                                );
-                            }
-                            ui.add(egui::Slider::new(&mut b.smooth_s, 0.0..=1.0).text("сглаживание, с"))
-                                .on_hover_text("инерция огибающей. Больше - лампы и OSC менее дёрганые, удар размазан");
-                        })
-                        .response;
-                        probe::open_on_right_click(&band_r, ProbeId::Band(i as u8), &mut probe_hit);
-                    }
-                });
+                if let Some(ncols) = band_columns(bands.len()) {
+                    ui.columns(ncols, |cols| {
+                        for (i, b) in bands.iter_mut().enumerate() {
+                            let ui = &mut cols[i];
+                            let live_gain = band_live_gain(&live_gains, i);
+                            let band_r = ui.group(|ui| {
+                                ui.horizontal(|ui| {
+                                    ui.checkbox(&mut b.active, "").on_hover_text("выкл - полоса даёт 0, детектор на ней молчит");
+                                    ui.strong(&b.name);
+                                    probe::lupa_button(ui, ProbeId::Band(i as u8), &mut probe_hit);
+                                });
+                                ui.add(egui::DragValue::new(&mut b.cutoff_hz).speed(1.0).suffix(" Hz"))
+                                    .on_hover_text("частота среза фильтра этой полосы");
+                                ui.add(egui::DragValue::new(&mut b.rolloff_db_oct).speed(0.5).prefix("спад "))
+                                    .on_hover_text("крутизна фильтра, дБ/октава: круче - меньше соседних частот");
+                                ui.add(egui::DragValue::new(&mut b.resonance).speed(0.01).prefix("Q "))
+                                    .on_hover_text("горбик на частоте среза");
+                                ui.add(egui::Slider::new(&mut b.pregain, 0.0..=8.0).text("до порога x"))
+                                    .on_hover_text("умножает RMS полосы до вычитания порога. Mid/high обычно выше, чтобы слабый RMS дотягивал");
+                                ui.add(egui::Slider::new(&mut b.threshold, 0.0..=1.0).text("порог тишины"))
+                                    .on_hover_text("вычитается из RMS. Ниже порога уровень полосы = 0");
+                                band_gain_ui(ui, &mut b.gain, live_gain, control_on);
+                                ui.add(egui::Slider::new(&mut b.add, -1.0..=1.0).text("сдвиг после"))
+                                    .on_hover_text("после clamp 0..100, до сглаживания. Отрицательный - /low /mid /high уходят ниже 0. Для QLC есть тумблер clip >= 0.");
+                                if b.add < 0.0 {
+                                    ui.colored_label(
+                                        egui::Color32::from_rgb(255, 160, 60),
+                                        format!("add {:+.2}: полоса может быть < 0", b.add),
+                                    );
+                                }
+                                ui.add(egui::Slider::new(&mut b.smooth_s, 0.0..=1.0).text("сглаживание, с"))
+                                    .on_hover_text("инерция огибающей. Больше - лампы и OSC менее дёрганые, удар размазан");
+                            })
+                            .response;
+                            probe::open_on_right_click(&band_r, ProbeId::Band(i as u8), &mut probe_hit);
+                        }
+                    });
+                } else {
+                    ui.weak("Полосы не настроены (список bands в пресете пуст).");
+                }
 
                 ui.separator();
                 ui.heading("Детекторы");
@@ -1085,38 +1037,30 @@ impl eframe::App for App {
 
         {
             let ctrl = &mut self.cfg_edit.control;
-            if probe::sigmoid_window(ctx, "кривая порога kick", &mut self.sig_win[0], &mut ctrl.kick_sigmoid, m.control.kick_x) {
-                self.config_dirty = true;
-            }
+            let _ = probe::sigmoid_window(ctx, "кривая порога kick", &mut self.sig_win[0], &mut ctrl.kick_sigmoid, m.control.kick_x);
         }
         {
             let ctrl = &mut self.cfg_edit.control;
-            if probe::sigmoid_window(ctx, "кривая порога snare", &mut self.sig_win[1], &mut ctrl.snare_sigmoid, m.control.snare_x) {
-                self.config_dirty = true;
-            }
+            let _ = probe::sigmoid_window(ctx, "кривая порога snare", &mut self.sig_win[1], &mut ctrl.snare_sigmoid, m.control.snare_x);
         }
         {
             let ctrl = &mut self.cfg_edit.control;
-            if probe::sigmoid_window(ctx, "кривая порога rythm", &mut self.sig_win[2], &mut ctrl.rythm_sigmoid, m.control.rythm_x) {
-                self.config_dirty = true;
-            }
+            let _ = probe::sigmoid_window(ctx, "кривая порога rythm", &mut self.sig_win[2], &mut ctrl.rythm_sigmoid, m.control.rythm_x);
         }
 
         if let Some(id) = probe_hit {
             self.probe = Some(id);
             self.probe_entered = false;
         }
-        if probe::poster(
+        let _ = probe::poster(
             ctx,
             &mut self.show_poster,
             &mut self.cfg_edit,
             &m,
             &mut self.probe,
             &mut self.probe_entered,
-        ) {
-            self.mark_dirty();
-        }
-        if probe::popup(
+        );
+        let _ = probe::popup(
             ctx,
             ProbeUi {
                 slot: &mut self.probe,
@@ -1125,19 +1069,58 @@ impl eframe::App for App {
                 metrics: &m,
             },
             &mut self.cfg_edit,
-        ) {
-            self.mark_dirty();
-        }
+        );
 
-        // Короткий write-lock: коммитим локальный конфиг при изменениях или во время drag.
-        if self.config_dirty || ctx.input(|i| i.pointer.any_down()) {
-            self.commit_config();
+        // Короткий write-lock: коммитим конфиг сразу при любом изменении (drag и ввод с клавиатуры).
+        let pointer_down = ctx.input(|i| i.pointer.any_down()) || ctx.dragged_id().is_some();
+        if self.cfg_edit != self.last_committed {
+            let prev = self.last_committed.clone();
+            self.commit_config_only();
+            if !pointer_down {
+                self.undo.record_change(prev, &self.cfg_edit);
+            }
         }
     }
+}
+
+fn band_columns(bands_len: usize) -> Option<usize> {
+    (bands_len > 0).then_some(bands_len)
+}
+
+fn band_live_gain(live_gains: &[f32; 3], idx: usize) -> f32 {
+    live_gains.get(idx).copied().unwrap_or(1.0)
 }
 
 fn spectrum_plot_points(spectrum: &[f32; crate::shared::SPECTRUM_DRAW_BINS], len: usize) -> Vec<[f64; 2]> {
     (0..len.min(crate::shared::SPECTRUM_DRAW_BINS))
         .map(|i| [i as f64, spectrum[i] as f64])
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn band_ui_helpers_handle_0_2_3_and_5_bands() {
+        let live = [1.2, 2.3, 3.4];
+
+        // 0 полос: ui.columns(0, ...) вызывать нельзя.
+        assert_eq!(band_columns(0), None);
+
+        // 2 полосы.
+        assert_eq!(band_columns(2), Some(2));
+        let g2: Vec<f32> = (0..2).map(|i| band_live_gain(&live, i)).collect();
+        assert_eq!(g2, vec![1.2, 2.3]);
+
+        // 3 полосы (штатный пресет).
+        assert_eq!(band_columns(3), Some(3));
+        let g3: Vec<f32> = (0..3).map(|i| band_live_gain(&live, i)).collect();
+        assert_eq!(g3, vec![1.2, 2.3, 3.4]);
+
+        // 5 полос: лишние полосы получают дефолтный живой гейн 1.0 без паники.
+        assert_eq!(band_columns(5), Some(5));
+        let g5: Vec<f32> = (0..5).map(|i| band_live_gain(&live, i)).collect();
+        assert_eq!(g5, vec![1.2, 2.3, 3.4, 1.0, 1.0]);
+    }
 }
