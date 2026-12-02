@@ -5,6 +5,7 @@
 
 
 mod audio;
+mod audio_picker;
 mod calib;
 mod config;
 mod control;

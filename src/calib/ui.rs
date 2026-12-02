@@ -139,45 +139,6 @@ pub enum CalibUiAction {
     },
 }
 
-fn input_choice_label(
-    choice: &CalibInputChoice,
-    pulse_sources: &[PulseSource],
-    current_engine_dev: &str,
-) -> String {
-    match choice {
-        CalibInputChoice::CurrentEngine => {
-            if current_engine_dev.is_empty() || current_engine_dev == "-" {
-                "Как в основной программе (текущий вход)".into()
-            } else {
-                format!("Текущий вход движка ({current_engine_dev})")
-            }
-        }
-        CalibInputChoice::PulseSource(name) => {
-            if let Some(s) = pulse_sources.iter().find(|p| &p.name == name) {
-                let tag = if s.is_monitor { "monitor" } else { "микрофон" };
-                format!("Pulse [{tag}]: {}", s.label())
-            } else {
-                format!("Pulse: {name}")
-            }
-        }
-        CalibInputChoice::CpalDevice(name) => format!("CPAL: {name}"),
-    }
-}
-
-fn output_choice_label(choice: &CalibOutputChoice, pulse_sinks: &[PulseSink]) -> String {
-    match choice {
-        CalibOutputChoice::CpalDefault => "CPAL: По умолчанию (default)".into(),
-        CalibOutputChoice::PulseSink(name) => {
-            if let Some(s) = pulse_sinks.iter().find(|p| &p.name == name) {
-                format!("Pulse: {}", s.label())
-            } else {
-                format!("Pulse: {name}")
-            }
-        }
-        CalibOutputChoice::CpalDevice(name) => format!("CPAL: {name}"),
-    }
-}
-
 /// Отрисовать окно мастера калибровки площадки.
 pub fn calib_window(
     state: &mut CalibUiState,
@@ -252,59 +213,15 @@ pub fn calib_window(
                 ui.add_enabled_ui(!is_busy, |ui| {
                     ui.horizontal(|ui| {
                         ui.label("Вход (чем слушать):");
-                        let in_label = input_choice_label(
-                            &state.input_choice,
+                        crate::audio_picker::calib_input_picker_ui(
+                            ui,
+                            "calib_in_dev",
+                            420.0,
+                            &mut state.input_choice,
                             &state.pulse_sources,
+                            &state.input_devices,
                             current_engine_dev,
                         );
-                        egui::ComboBox::from_id_salt("calib_in_dev")
-                            .selected_text(in_label)
-                            .width(420.0)
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(
-                                    &mut state.input_choice,
-                                    CalibInputChoice::CurrentEngine,
-                                    input_choice_label(
-                                        &CalibInputChoice::CurrentEngine,
-                                        &state.pulse_sources,
-                                        current_engine_dev,
-                                    ),
-                                );
-                                // Сначала физические микрофоны PulseAudio, потом .monitor
-                                if !state.pulse_sources.is_empty() {
-                                    ui.separator();
-                                    ui.weak("— PulseAudio / PipeWire (физические входы) —");
-                                    for s in state.pulse_sources.iter().filter(|s| !s.is_monitor) {
-                                        ui.selectable_value(
-                                            &mut state.input_choice,
-                                            CalibInputChoice::PulseSource(s.name.clone()),
-                                            format!("Pulse [микрофон]: {}", s.label()),
-                                        );
-                                    }
-                                    ui.weak("— PulseAudio / PipeWire (мониторы / loopback) —");
-                                    for s in state.pulse_sources.iter().filter(|s| s.is_monitor) {
-                                        ui.selectable_value(
-                                            &mut state.input_choice,
-                                            CalibInputChoice::PulseSource(s.name.clone()),
-                                            format!("Pulse [monitor]: {}", s.label()),
-                                        );
-                                    }
-                                }
-                                if !state.input_devices.is_empty() {
-                                    ui.separator();
-                                    ui.weak("— CPAL (ALSA / WASAPI — для XR18 18ch) —");
-                                    for d in &state.input_devices {
-                                        if d.is_loopback {
-                                            continue;
-                                        }
-                                        ui.selectable_value(
-                                            &mut state.input_choice,
-                                            CalibInputChoice::CpalDevice(d.name.clone()),
-                                            format!("CPAL: {} [{}ch]", d.name, d.channels),
-                                        );
-                                    }
-                                }
-                            });
                     });
 
                     // Подсветка, если в акустическом режиме выбран цифровой .monitor
@@ -362,37 +279,14 @@ pub fn calib_window(
                     ui.add_enabled_ui(!is_busy, |ui| {
                         ui.horizontal(|ui| {
                             ui.label("Выход (куда играть):");
-                            let out_label =
-                                output_choice_label(&state.output_choice, &state.pulse_sinks);
-                            egui::ComboBox::from_id_salt("calib_out_dev")
-                                .selected_text(out_label)
-                                .width(420.0)
-                                .show_ui(ui, |ui| {
-                                    if !state.pulse_sinks.is_empty() {
-                                        ui.weak("— PulseAudio / PipeWire (pacat) —");
-                                        for s in &state.pulse_sinks {
-                                            ui.selectable_value(
-                                                &mut state.output_choice,
-                                                CalibOutputChoice::PulseSink(s.name.clone()),
-                                                format!("Pulse: {}", s.label()),
-                                            );
-                                        }
-                                        ui.separator();
-                                    }
-                                    ui.weak("— CPAL (ALSA / WASAPI — для XR18 18ch) —");
-                                    ui.selectable_value(
-                                        &mut state.output_choice,
-                                        CalibOutputChoice::CpalDefault,
-                                        "CPAL: По умолчанию (default)",
-                                    );
-                                    for d in &state.output_devices {
-                                        ui.selectable_value(
-                                            &mut state.output_choice,
-                                            CalibOutputChoice::CpalDevice(d.name.clone()),
-                                            format!("CPAL: {} [{}ch]", d.name, d.channels),
-                                        );
-                                    }
-                                });
+                            crate::audio_picker::calib_output_picker_ui(
+                                ui,
+                                "calib_out_dev",
+                                420.0,
+                                &mut state.output_choice,
+                                &state.pulse_sinks,
+                                &state.output_devices,
+                            );
                         });
 
                         // Выбор выходной пары каналов (актуально для многоканальных CPAL-выходов, напр. XR18 17–18)
