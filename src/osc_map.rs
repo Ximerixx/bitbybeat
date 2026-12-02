@@ -14,6 +14,7 @@ pub const OSC_CHANNEL_LIST: &[(&str, &str)] = &[
     ("fmsd", "fmsd"),
     ("smsd", "smsd"),
     ("beatPhase", "фаза такта"),
+    ("bpm", "текущий темп BPM (PLL)"),
     ("trigger4k", "доля 1/4 kick"),
     ("trigger8k", "доля 1/8 kick"),
     ("trigger16k", "доля 1/16 kick"),
@@ -29,6 +30,7 @@ pub struct AnalysisFrame {
     pub frame_id: u64,
     pub t_mono: f64,
     pub beat_phase: f32,
+    pub bpm: f32,
     pub levels: [f32; 3],
     pub kick: (f32, f32),
     pub snare: (f32, f32),
@@ -92,6 +94,7 @@ pub fn build_snapshot(frame: &AnalysisFrame, cfg: &Config, prev_triggers: &mut T
         OscChannel { address: "fmsd".into(), value: frame.fms },
         OscChannel { address: "smsd".into(), value: frame.sms },
         OscChannel { address: "beatPhase".into(), value: frame.beat_phase },
+        OscChannel { address: "bpm".into(), value: frame.bpm },
     ];
 
     let mut pulses = Vec::new();

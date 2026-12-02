@@ -970,7 +970,17 @@ impl eframe::App for App {
                 ui.heading("Метры");
                 ui.label(format!("устройство: {}", m.device_name));
                 ui.label(format!("sr: {:.0} Гц   OSC-каналов: {}", m.sample_rate, m.osc_channels));
-                ui.label(format!("beat phase: {:.3}", m.beat_phase));
+                ui.horizontal(|ui| {
+                    ui.label(format!(
+                        "BPM: {:.1} ({:.0}%)   phase: {:.2}",
+                        m.bpm,
+                        m.bpm_confidence * 100.0,
+                        m.beat_phase
+                    ));
+                    if m.silenced {
+                        ui.colored_label(egui::Color32::from_rgb(160, 160, 180), "[SILENCE]");
+                    }
+                });
                 if m.kick_bar_pos > 0 || m.snare_bar_pos > 0 {
                     ui.label(format!(
                         "такт: kick {}/4  snare {}/4",
@@ -1089,20 +1099,84 @@ impl eframe::App for App {
 
                 ui.separator();
                 ui.heading("Детекторы");
-                ui.weak("Kick смотрит RMS low, snare - high, rythm - спектральный flux. Выход 0/1 идёт в OSC (/kick /snare /rythm) и в счётчики долей.");
+                {
+                    let det_cfg = &mut self.cfg_edit.detection;
+                    ui.horizontal(|ui| {
+                        ui.label("Режим:");
+                        ui.selectable_value(
+                            &mut det_cfg.mode,
+                            crate::config::DetectorMode::ClassicRms,
+                            "Classic (RMS)",
+                        );
+                        ui.selectable_value(
+                            &mut det_cfg.mode,
+                            crate::config::DetectorMode::TransientSuperFlux,
+                            "Transient (SuperFlux)",
+                        );
+                        ui.separator();
+                        ui.checkbox(&mut det_cfg.pll_beat_phase, "PLL /beatPhase")
+                            .on_hover_text("гладкая непрерывная фаза 0..1 от BPM/PLL трекера (не замирает в ямах)");
+                    });
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut det_cfg.silence_gate_enabled, "Silence Gate")
+                            .on_hover_text("подавлять триггеры и не ронять flux_peak ниже порога тишины");
+                        ui.add_enabled(
+                            det_cfg.silence_gate_enabled,
+                            egui::DragValue::new(&mut det_cfg.silence_gate_db)
+                                .range(-85.0..=-15.0)
+                                .speed(0.5)
+                                .suffix(" dB"),
+                        );
+                        if det_cfg.mode == crate::config::DetectorMode::TransientSuperFlux {
+                            ui.separator();
+                            ui.add(
+                                egui::DragValue::new(&mut det_cfg.kick_hi_hz)
+                                    .range(95.0..=300.0)
+                                    .speed(2.0)
+                                    .prefix("kick до ")
+                                    .suffix(" Гц"),
+                            );
+                            ui.add(
+                                egui::DragValue::new(&mut det_cfg.median_window_s)
+                                    .range(0.2..=2.0)
+                                    .speed(0.05)
+                                    .prefix("окно ")
+                                    .suffix(" с"),
+                            );
+                        }
+                    });
+                }
+                let is_sf = self.cfg_edit.detection.mode == crate::config::DetectorMode::TransientSuperFlux;
+                if is_sf {
+                    ui.weak("SuperFlux (FFT 2048): kick=НЧ-транзиент, snare=пружина×Flatness−хэты, rythm=36 лог-полос. Порог = α × медиана + пол.");
+                } else {
+                    ui.weak("Classic: kick смотрит RMS low, snare - high, rythm - спектральный flux. Выход 0/1 идёт в OSC (/kick /snare /rythm) и в счётчики долей.");
+                }
                 for (idx, d) in self.cfg_edit.detectors.iter_mut().enumerate() {
                     let manual = !control_on || idx == 2;
                     ui.horizontal(|ui| {
                         ui.checkbox(&mut d.active, "").on_hover_text("выкл - нет импульсов в OSC");
                         ui.strong(&d.name);
-                        ui.add_enabled(manual, egui::DragValue::new(&mut d.threshold).range(0.0..=100.0).speed(0.01).prefix("порог "))
-                            .on_hover_text(if idx == 2 {
-                                "порог по flux (0..1)"
-                            } else {
-                                "когда RMS полосы выше - gate. При адаптиве крутилка серая, порог считает кривая"
-                            });
+                        if is_sf {
+                            let (alpha, floor) = match idx {
+                                0 => (&mut self.cfg_edit.detection.kick_alpha, &mut self.cfg_edit.detection.kick_floor),
+                                1 => (&mut self.cfg_edit.detection.snare_alpha, &mut self.cfg_edit.detection.snare_floor),
+                                _ => (&mut self.cfg_edit.detection.rythm_alpha, &mut self.cfg_edit.detection.rythm_floor),
+                            };
+                            ui.add(egui::DragValue::new(alpha).range(1.0..=6.0).speed(0.05).prefix("α "))
+                                .on_hover_text("множитель скользящей медианы ODF (выше — строже, меньше ложных)");
+                            ui.add(egui::DragValue::new(floor).range(0.005..=1.0).speed(0.005).prefix("пол "))
+                                .on_hover_text("минимальный порог ODF в тихих местах");
+                        } else {
+                            ui.add_enabled(manual, egui::DragValue::new(&mut d.threshold).range(0.0..=100.0).speed(0.01).prefix("порог "))
+                                .on_hover_text(if idx == 2 {
+                                    "порог по flux (0..1)"
+                                } else {
+                                    "когда RMS полосы выше - gate. При адаптиве крутилка серая, порог считает кривая"
+                                });
+                        }
                         ui.add(egui::DragValue::new(&mut d.retrigger_s).range(0.0..=5.0).speed(0.005).prefix("пауза "))
-                            .on_hover_text("после импульса столько секунд новый удар игнорируется. 0 - можно дребезжать");
+                            .on_hover_text("после импульса столько секунд новый удар игнорируется");
                     });
                     ui.horizontal(|ui| {
                         ui.checkbox(&mut d.hysteresis_enabled, "гистерезис")

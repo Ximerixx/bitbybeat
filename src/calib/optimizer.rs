@@ -842,8 +842,182 @@ pub fn calibrate_from_recording(
 
     cfg.control.enabled = true;
 
-    // Финальная честная проверка «ПОСЛЕ калибровки» на полном пайплайне
-    let after_score = evaluate_all(&feats, srf, &cfg, manifest, body_start_s, stretch);
+    // Настраиваем Silence Gate выше измеренного шума тракта, но с безопасным запасом ниже тихого тела трека.
+    let scaled_noise = (diag.noise_rms_raw * cfg.input_gain.gain).max(1e-5);
+    let body_p10_rms = percentile(
+        &body_feats.iter().map(|f| f.input_rms).collect::<Vec<_>>(),
+        0.10,
+    )
+    .max(1e-4);
+    let gate_lin = (scaled_noise * 1.4).min(body_p10_rms * 0.45).max(1e-4);
+    cfg.detection.silence_gate_enabled = true;
+    cfg.detection.silence_gate_db = (20.0 * gate_lin.log10()).clamp(-72.0, -28.0);
+    cfg.detection.mode = crate::config::DetectorMode::ClassicRms;
+
+    let classic_score = evaluate_all(&feats, srf, &cfg, manifest, body_start_s, stretch);
+
+    // ── Стадия 4B: оптимизация транзиентного режима `TransientSuperFlux` + сравнение с Classic ──
+    let mut sf_cfg = cfg.clone();
+    sf_cfg.detection.mode = crate::config::DetectorMode::TransientSuperFlux;
+    sf_cfg.detection.pll_beat_phase = true;
+    sf_cfg.detection.kick_hi_hz = if need_low_shift {
+        best_low_cut.clamp(160.0, 260.0)
+    } else {
+        145.0
+    };
+    let sf_feats = if (sf_cfg.detection.kick_hi_hz - cfg.detection.kick_hi_hz).abs() > 1.0 {
+        extract_hop_features(captured_mono, srf, &sf_cfg)
+    } else {
+        feats.clone()
+    };
+    let sf_silence_lin = 10f32.powf(sf_cfg.detection.silence_gate_db / 20.0);
+    let mut sf_silenced = Vec::with_capacity(sf_feats.len());
+    let mut sf_silence_timer = 0.0f32;
+    for f in &sf_feats {
+        let sil = if sf_cfg.detection.silence_gate_enabled && f.input_rms < sf_silence_lin {
+            sf_silence_timer += hop_dt;
+            sf_silence_timer >= 0.15
+        } else {
+            sf_silence_timer = 0.0;
+            false
+        };
+        sf_silenced.push(sil);
+    }
+
+    let optimize_sf_channel = |odf_vals: &[f32],
+                               events: &[TrackEvent],
+                               trap_kinds: &[TrapKind],
+                               min_rt: f32|
+     -> (f32, f32, f32) {
+        let body_odf: Vec<f32> = odf_vals
+            .iter()
+            .zip(&times_rel)
+            .filter_map(|(&v, &t)| if t >= 0.0 && t <= manifest.body_duration_s { Some(v) } else { None })
+            .collect();
+        let p98 = percentile(&body_odf, 0.98).max(0.05);
+        // Предвычисляем скользящую медиану 1 раз на канал (идентично MedianPeakDetector) — ~70x быстрее!
+        let target_len = ((sf_cfg.detection.median_window_s.clamp(0.15, 2.5)) / hop_dt.max(1e-4))
+            .round() as usize;
+        let target_len = target_len.clamp(8, 512);
+        let mut medians = vec![0.0f32; odf_vals.len()];
+        let mut scratch = Vec::with_capacity(target_len);
+        for i in 0..odf_vals.len() {
+            let start = (i + 1).saturating_sub(target_len);
+            scratch.clear();
+            scratch.extend_from_slice(&odf_vals[start..=i]);
+            let mid = scratch.len() / 2;
+            let (_, m, _) = scratch.select_nth_unstable_by(mid, f32::total_cmp);
+            medians[i] = *m;
+        }
+
+        let alphas = [1.2f32, 1.6, 2.0, 2.5, 3.1, 3.8, 4.6];
+        let floor_fracs = [0.06f32, 0.14, 0.24, 0.36, 0.50, 0.65];
+        let rts = [min_rt, (min_rt + 0.045).min(0.24), (min_rt + 0.09).min(0.30)];
+
+        let mut best_obj = -1.0f32;
+        let mut best_a = 2.4f32;
+        let mut best_fl = p98 * 0.16;
+        let mut best_rt = min_rt;
+        let mut hits = Vec::new();
+
+        for &a in &alphas {
+            let a_eff = a.max(0.5);
+            for &ff in &floor_fracs {
+                let fl = (p98 * ff).clamp(0.005, 1.5);
+                let fl_eff = fl.max(1e-4);
+                for &rt in &rts {
+                    let rt_eff = rt.max(0.045);
+                    let mut prev2 = 0.0f32;
+                    let mut prev1 = 0.0f32;
+                    let mut prev1_thr = 0.0f32;
+                    let mut cooldown = 0.0f32;
+                    hits.clear();
+                    for i in 0..odf_vals.len() {
+                        if cooldown > 0.0 {
+                            cooldown -= hop_dt;
+                        }
+                        let odf = odf_vals[i];
+                        let cur_thr = (a_eff * medians[i] + fl_eff).max(fl_eff);
+                        let is_peak = prev1 >= prev2 && prev1 > odf && prev1 > prev1_thr;
+                        if !sf_silenced[i] && is_peak && cooldown <= 0.0 {
+                            cooldown = rt_eff;
+                            let t = times_rel[i];
+                            if t >= -0.05 && t <= manifest.body_duration_s + 0.05 {
+                                hits.push(t);
+                            }
+                        }
+                        prev2 = prev1;
+                        prev1 = odf;
+                        prev1_thr = cur_thr;
+                    }
+                    let sc = evaluate_channel(&hits, events, &manifest.traps, trap_kinds);
+                    if sc.f_beta > best_obj {
+                        best_obj = sc.f_beta;
+                        best_a = a;
+                        best_fl = fl;
+                        best_rt = rt;
+                    }
+                }
+            }
+        }
+        (best_a, best_fl, best_rt)
+    };
+
+    let sf_k_odf: Vec<f32> = sf_feats.iter().map(|f| f.sf_kick).collect();
+    let sf_s_odf: Vec<f32> = sf_feats.iter().map(|f| f.sf_snare).collect();
+    let sf_r_odf: Vec<f32> = sf_feats.iter().map(|f| f.sf_rythm).collect();
+
+    let (ka, kfl, krt) = optimize_sf_channel(
+        &sf_k_odf,
+        &manifest.kicks,
+        &[TrapKind::SustainedSubBass, TrapKind::LoudMelodicBreak, TrapKind::Silence],
+        min_kick_retrig.max(0.11),
+    );
+    let (sa, sfl, srt) = optimize_sf_channel(
+        &sf_s_odf,
+        &manifest.snares,
+        &[TrapKind::HiHatRollNoSnare, TrapKind::LoudMelodicBreak, TrapKind::Silence],
+        min_snare_retrig.max(0.11),
+    );
+    let (ra, rfl, rrt) = optimize_sf_channel(
+        &sf_r_odf,
+        &manifest.rythms,
+        &[TrapKind::Silence],
+        0.09,
+    );
+
+    sf_cfg.detection.kick_alpha = ka;
+    sf_cfg.detection.kick_floor = kfl;
+    sf_cfg.detection.snare_alpha = sa;
+    sf_cfg.detection.snare_floor = sfl;
+    sf_cfg.detection.rythm_alpha = ra;
+    sf_cfg.detection.rythm_floor = rfl;
+    if let Some(d) = sf_cfg.detectors.get_mut(0) { d.retrigger_s = krt; }
+    if let Some(d) = sf_cfg.detectors.get_mut(1) { d.retrigger_s = srt; }
+    if let Some(d) = sf_cfg.detectors.get_mut(2) { d.retrigger_s = rrt; }
+
+    let sf_score = evaluate_all(&sf_feats, srf, &sf_cfg, manifest, body_start_s, stretch);
+
+    let total_metric = |sc: &Scorecard| sc.kick.f_beta + sc.snare.f_beta + 0.5 * sc.rythm.f_beta;
+    let classic_tot = total_metric(&classic_score);
+    let sf_tot = total_metric(&sf_score);
+
+    let (final_cfg, after_score) = if sf_tot >= classic_tot - 0.02 {
+        notes.push(format!(
+            "Выбран режим Transient (SuperFlux + PLL): суммарный F={sf_tot:.2} против Classic F={classic_tot:.2} (kick α={ka:.1}, snare α={sa:.1}, Silence Gate {:.0} дБ).",
+            sf_cfg.detection.silence_gate_db
+        ));
+        (sf_cfg, sf_score)
+    } else {
+        // Сохраняем откалиброванные параметры SuperFlux внутри cfg.detection, чтобы при ручном переключении они уже были готовы!
+        cfg.detection = sf_cfg.detection;
+        cfg.detection.mode = crate::config::DetectorMode::ClassicRms;
+        notes.push(format!(
+            "Выбран режим Classic (RMS): F={classic_tot:.2} против SuperFlux F={sf_tot:.2} (Silence Gate {:.0} дБ).",
+            cfg.detection.silence_gate_db
+        ));
+        (cfg, classic_score)
+    };
 
     if mode == CalibMode::AcousticMic {
         notes.push(format!(
@@ -860,7 +1034,7 @@ pub fn calibrate_from_recording(
         diagnostics: diag,
         before: before_score,
         after: after_score,
-        calibrated_config: cfg,
+        calibrated_config: final_cfg,
         summary_notes: notes,
     })
 }
