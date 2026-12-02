@@ -27,6 +27,7 @@ pub struct App {
     audio_applied: AudioInputKey,
     undo: UndoStack,
     devices: Vec<audio::DeviceInfo>,
+    pw_nodes: Vec<audio::PipeWireNode>,
     pulse_sources: Vec<audio::PulseSource>,
     preset_path: String,
     host_edit: String,
@@ -68,6 +69,7 @@ impl App {
             audio_applied,
             undo: UndoStack::new(),
             devices: audio::list_input_devices(),
+            pw_nodes: audio::list_pipewire_nodes(),
             pulse_sources: audio::list_pulse_sources(),
             preset_path: "preset.ron".into(),
             host_edit,
@@ -700,73 +702,93 @@ impl eframe::App for App {
                 {
                 let cfg = &mut self.cfg_edit;
 
-                if cfg.input.source == Source::File {
-                    ui.colored_label(
-                        egui::Color32::from_rgb(255, 160, 60),
-                        "в пресете выбран Source::File (не поддерживается) — переключи на Устройство",
-                    );
-                }
-                egui::ComboBox::from_label("source")
+                egui::ComboBox::from_label("источник")
                     .selected_text(match cfg.input.source {
-                        Source::Device => "Устройство",
-                        Source::File => "Файл (не подд.)",
+                        Source::Device => "Устройство / Бэкенд",
+                        Source::File => "Аудиофайл (WAV/MP3)",
                     })
                     .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut cfg.input.source, Source::Device, "Устройство");
+                        ui.selectable_value(&mut cfg.input.source, Source::Device, "Устройство / Бэкенд");
+                        ui.selectable_value(&mut cfg.input.source, Source::File, "Аудиофайл (WAV/MP3)");
                     });
 
-                let pm = ui.checkbox(&mut cfg.input.prefer_monitor, "предпочитать системный звук")
-                    .on_hover_text("при режиме «Авто» автоматически выбрать системный звук: monitor (Linux) или loopback вывода (Windows)");
-                if pm.changed() && cfg.input.prefer_monitor {
-                    if let Some(mon) = self.pulse_sources.iter().find(|s| s.is_monitor) {
-                        cfg.input.pulse_source = Some(mon.name.clone());
-                        cfg.input.device = None;
-                    } else if audio::loopback_supported() {
-                        cfg.input.pulse_source = None;
-                        cfg.input.device = Some(audio::LOOPBACK_PREFIX.to_string());
+                if cfg.input.source == Source::File {
+                    let mut fp = cfg.input.file_path.clone().unwrap_or_default();
+                    ui.horizontal(|ui| {
+                        ui.label("Файл:");
+                        if ui.add(egui::TextEdit::singleline(&mut fp).desired_width(220.0)).changed() {
+                            cfg.input.file_path = if fp.trim().is_empty() { None } else { Some(fp) };
+                        }
+                    });
+                    ui.weak("WAV читается нативно, MP3/FLAC/OGG — через ffmpeg (крутится по кругу).");
+                } else {
+                    let pm = ui.checkbox(&mut cfg.input.prefer_monitor, "предпочитать системный звук")
+                        .on_hover_text("при режиме «Авто» автоматически выбрать системный звук: monitor (Linux) или loopback вывода (Windows)");
+                    if pm.changed() && cfg.input.prefer_monitor {
+                        if let Some(mon) = self.pulse_sources.iter().find(|s| s.is_monitor) {
+                            cfg.input.pulse_source = Some(mon.name.clone());
+                            cfg.input.device = None;
+                        } else if audio::loopback_supported() {
+                            cfg.input.pulse_source = None;
+                            cfg.input.device = Some(audio::LOOPBACK_PREFIX.to_string());
+                        }
                     }
-                }
 
-                ui.label("Аудиовход:");
-                crate::audio_picker::main_input_picker_ui(
-                    ui,
-                    "main_audio_input_picker",
-                    290.0,
-                    &mut cfg.input,
-                    &self.pulse_sources,
-                    &self.devices,
-                );
-
-                // Выбор каналов для многоканальных устройств (микшер/интерфейс, в т.ч. при device: None).
-                if cfg.input.pulse_source.is_none() {
-                    let nch = device_channels_for_pick(
-                        cfg.input.device.as_deref(),
-                        &m.device_name,
+                    ui.label("Аудиовход (PipeWire / Pulse / JACK / CPAL):");
+                    crate::audio_picker::main_input_picker_ui(
+                        ui,
+                        "main_audio_input_picker",
+                        290.0,
+                        &mut cfg.input,
+                        &self.pw_nodes,
+                        &self.pulse_sources,
                         &self.devices,
                     );
-                    if nch > 1 {
-                        ui.label(format!("каналы устройства: {nch} - выбери нужные (1-2)"));
-                        egui::ScrollArea::horizontal().max_height(64.0).show(ui, |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                for i in 0..nch as usize {
-                                    let mut on = cfg.input.channels_pick.contains(&i);
-                                    if ui.toggle_value(&mut on, format!("{i}"))
-                                        .on_hover_text(format!("канал {i}"))
-                                        .changed()
-                                    {
-                                        if on { cfg.input.channels_pick.push(i); }
-                                        else { cfg.input.channels_pick.retain(|&x| x != i); }
-                                        cfg.input.channels_pick.sort_unstable();
+
+                    // Выбор каналов для многоканальных устройств (CPAL/JACK/ASIO и нативный PipeWire!).
+                    if cfg.input.pulse_source.is_none() {
+                        let pw_ch = cfg
+                            .input
+                            .device
+                            .as_deref()
+                            .filter(|d| audio::is_pipewire_name(d))
+                            .and_then(|d| self.pw_nodes.iter().find(|n| n.config_key == d))
+                            .map(|n| n.channels)
+                            .unwrap_or(0);
+                        let nch = if pw_ch > 0 {
+                            pw_ch
+                        } else {
+                            device_channels_for_pick(
+                                cfg.input.device.as_deref(),
+                                &m.device_name,
+                                &self.devices,
+                            )
+                        };
+                        if nch > 1 {
+                            ui.label(format!("каналы устройства: {nch} - выбери нужные (1-2)"));
+                            egui::ScrollArea::horizontal().max_height(64.0).show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    for i in 0..nch as usize {
+                                        let mut on = cfg.input.channels_pick.contains(&i);
+                                        if ui.toggle_value(&mut on, format!("{}", i + 1))
+                                            .on_hover_text(format!("канал {} (индекс {i})", i + 1))
+                                            .changed()
+                                        {
+                                            if on { cfg.input.channels_pick.push(i); }
+                                            else { cfg.input.channels_pick.retain(|&x| x != i); }
+                                            cfg.input.channels_pick.sort_unstable();
+                                        }
                                     }
-                                }
+                                });
                             });
-                        });
-                        ui.weak("пусто = моно-даунмикс всех; выбранные усредняются в моно");
+                            ui.weak("пусто = моно-даунмикс всех; выбранные усредняются в моно");
+                        }
                     }
                 }
                 ui.horizontal(|ui| {
                     if ui.button("обновить списки").clicked() {
                         self.devices = audio::list_input_devices();
+                        self.pw_nodes = audio::list_pipewire_nodes();
                         self.pulse_sources = audio::list_pulse_sources();
                         if cfg.input.prefer_monitor && cfg.input.pulse_source.is_none() {
                             if let Some(mon) = self.pulse_sources.iter().find(|s| s.is_monitor) {

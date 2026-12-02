@@ -88,10 +88,19 @@ fn main() -> eframe::Result<()> {
     }
 
     if std::env::args().any(|a| a == "--list-devices") {
-        println!("== cpal input devices ==");
+        println!("== active backends: {} ==", audio::available_backend_names().join(", "));
+        println!("== pipewire nodes (pw-dump / pw-cat) ==");
+        for n in audio::list_pipewire_nodes() {
+            println!("  {} [{}ch, {:?}]  ({})", n.config_key, n.channels, n.kind, n.label());
+        }
+        println!("== cpal / jack / asio devices ==");
         for d in audio::list_input_devices() {
             let tag = if d.is_loopback {
                 " [loopback: системный вывод]"
+            } else if audio::is_jack_name(&d.name) {
+                " [JACK]"
+            } else if audio::is_asio_name(&d.name) {
+                " [ASIO]"
             } else if audio::is_monitor(&d.name) {
                 " [monitor]"
             } else {

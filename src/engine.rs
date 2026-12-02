@@ -744,13 +744,17 @@ fn open_audio(
     fallback_sr: f32,
 ) -> (Option<AudioInput>, Option<ringbuf::HeapCons<f32>>, f32, Option<String>) {
     let cfg = shared.config.load();
+    let rb = HeapRb::<f32>::new(RING_CAP);
+    let (prod, cons) = rb.split();
     if cfg.input.source == Source::File {
-        return (
-            None,
-            None,
-            fallback_sr,
-            Some("файловый вход не собран (feature file-input)".into()),
-        );
+        let path = cfg.input.file_path.as_deref().unwrap_or("");
+        return match AudioInput::open_file(path, prod) {
+            Ok(inp) => {
+                let sr = inp.sample_rate;
+                (Some(inp), Some(cons), sr, None)
+            }
+            Err(e) => (None, None, fallback_sr, Some(format!("файл: {e}"))),
+        };
     }
     let pulse_sources = if cfg.input.prefer_monitor
         && cfg.input.device.is_none()
@@ -765,8 +769,6 @@ fn open_audio(
         &pulse_sources,
         crate::audio::loopback_supported(),
     );
-    let rb = HeapRb::<f32>::new(RING_CAP);
-    let (prod, cons) = rb.split();
     match AudioInput::open(
         device.as_deref(),
         pulse_source.as_deref(),

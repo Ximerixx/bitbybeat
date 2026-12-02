@@ -4,7 +4,7 @@
 //! объединяет PulseAudio/PipeWire (физические микрофоны и `.monitor` отдельно),
 //! Windows WASAPI loopback и железные CPAL-устройства (вкл. 18-канальный XR18) в один аккуратный список.
 
-use crate::audio::{self, DeviceInfo, PulseSink, PulseSource};
+use crate::audio::{self, DeviceInfo, PipeWireNode, PulseSink, PulseSource, PwNodeKind};
 use crate::calib::io_live::{CalibInputChoice, CalibOutputChoice, OutputDeviceInfo};
 use crate::config::InputCfg;
 use eframe::egui;
@@ -54,11 +54,16 @@ impl MainInputChoice {
         }
     }
 
-    pub fn label(&self, pulse_sources: &[PulseSource], devices: &[DeviceInfo]) -> String {
+    pub fn label(
+        &self,
+        pw_nodes: &[PipeWireNode],
+        pulse_sources: &[PulseSource],
+        devices: &[DeviceInfo],
+    ) -> String {
         match self {
             Self::AutoDefault => "Авто (по умолчанию)".into(),
             Self::PulseSource(name) => format_pulse_source_label(name, pulse_sources),
-            Self::CpalDevice(name) => format_cpal_input_label(name, devices),
+            Self::CpalDevice(name) => format_device_label(name, pw_nodes, devices),
         }
     }
 }
@@ -74,7 +79,30 @@ pub fn format_pulse_source_label(name: &str, pulse_sources: &[PulseSource]) -> S
     }
 }
 
-pub fn format_cpal_input_label(name: &str, devices: &[DeviceInfo]) -> String {
+pub fn format_device_label(
+    name: &str,
+    pw_nodes: &[PipeWireNode],
+    devices: &[DeviceInfo],
+) -> String {
+    if audio::is_pipewire_name(name) {
+        if let Some(n) = pw_nodes.iter().find(|n| n.config_key == name) {
+            let tag = match n.kind {
+                PwNodeKind::Source => "вход",
+                PwNodeKind::Sink => "monitor",
+                PwNodeKind::AppStream => "app",
+            };
+            return format!("PW [{tag}]: {} [{}ch]", n.label(), n.channels);
+        }
+        return format!("PW: {}", audio::display_device_name(name));
+    }
+    if audio::is_jack_name(name) {
+        let base = audio::display_device_name(name);
+        return format!("JACK: {base}");
+    }
+    if audio::is_asio_name(name) {
+        let base = audio::display_device_name(name);
+        return format!("ASIO: {base}");
+    }
     if audio::is_loopback_name(name) {
         let base = audio::display_device_name(name);
         if base.is_empty() {
@@ -89,19 +117,20 @@ pub fn format_cpal_input_label(name: &str, devices: &[DeviceInfo]) -> String {
     }
 }
 
-/// Единый группированный комбобокс выбора аудиовхода для главной левой панели.
-/// Возвращает `true`, если пользователь изменил выбор.
+/// Единый группированный комбобокс выбора аудиовхода для главной левой панели
+/// (PipeWire нативный + PulseAudio + JACK + ASIO + WASAPI Loopback + CPAL).
 pub fn main_input_picker_ui(
     ui: &mut egui::Ui,
     id_salt: &str,
     width: f32,
     cfg: &mut InputCfg,
+    pw_nodes: &[PipeWireNode],
     pulse_sources: &[PulseSource],
     devices: &[DeviceInfo],
 ) -> bool {
     let mut choice = MainInputChoice::from_input_cfg(cfg);
     let prev = choice.clone();
-    let selected_text = choice.label(pulse_sources, devices);
+    let selected_text = choice.label(pw_nodes, pulse_sources, devices);
 
     egui::ComboBox::from_id_salt(id_salt)
         .selected_text(selected_text)
@@ -113,12 +142,31 @@ pub fn main_input_picker_ui(
                 "Авто (по умолчанию / системный звук)",
             );
 
+            // 1. Нативный PipeWire (многоканальный XR18 без блокировки ALSA + захват приложений!)
+            if !pw_nodes.is_empty() {
+                ui.separator();
+                ui.weak("— PipeWire (нативный, многоканальный и приложения) —");
+                for n in pw_nodes {
+                    let tag = match n.kind {
+                        PwNodeKind::Source => "вход",
+                        PwNodeKind::Sink => "monitor",
+                        PwNodeKind::AppStream => "app",
+                    };
+                    ui.selectable_value(
+                        &mut choice,
+                        MainInputChoice::CpalDevice(n.config_key.clone()),
+                        format!("PW [{tag}]: {} [{}ch]", n.label(), n.channels),
+                    );
+                }
+            }
+
+            // 2. PulseAudio (parec)
             if !pulse_sources.is_empty() {
                 let mics: Vec<&PulseSource> = pulse_sources.iter().filter(|s| !s.is_monitor).collect();
                 let mons: Vec<&PulseSource> = pulse_sources.iter().filter(|s| s.is_monitor).collect();
                 if !mics.is_empty() {
                     ui.separator();
-                    ui.weak("— PulseAudio / PipeWire (физические входы) —");
+                    ui.weak("— PulseAudio (физические входы) —");
                     for s in mics {
                         ui.selectable_value(
                             &mut choice,
@@ -129,7 +177,7 @@ pub fn main_input_picker_ui(
                 }
                 if !mons.is_empty() {
                     ui.separator();
-                    ui.weak("— PulseAudio / PipeWire (мониторы / loopback) —");
+                    ui.weak("— PulseAudio (мониторы / loopback) —");
                     for s in mons {
                         ui.selectable_value(
                             &mut choice,
@@ -140,6 +188,7 @@ pub fn main_input_picker_ui(
                 }
             }
 
+            // 3. Windows WASAPI Loopback
             if audio::loopback_supported() {
                 ui.separator();
                 ui.weak("— Системный вывод (WASAPI loopback) —");
@@ -161,7 +210,47 @@ pub fn main_input_picker_ui(
                 }
             }
 
-            let hw_devs: Vec<&DeviceInfo> = devices.iter().filter(|d| !d.is_loopback).collect();
+            // 4. JACK / PipeWire-JACK
+            let jack_devs: Vec<&DeviceInfo> = devices
+                .iter()
+                .filter(|d| !d.is_loopback && audio::is_jack_name(&d.name))
+                .collect();
+            if !jack_devs.is_empty() {
+                ui.separator();
+                ui.weak("— JACK / PipeWire-JACK (Patchbay) —");
+                for d in jack_devs {
+                    ui.selectable_value(
+                        &mut choice,
+                        MainInputChoice::CpalDevice(d.name.clone()),
+                        format!("JACK: {} [{}ch]", audio::display_device_name(&d.name), d.channels),
+                    );
+                }
+            }
+
+            // 5. ASIO (Windows Pro Audio)
+            let asio_devs: Vec<&DeviceInfo> = devices
+                .iter()
+                .filter(|d| !d.is_loopback && audio::is_asio_name(&d.name))
+                .collect();
+            if !asio_devs.is_empty() {
+                ui.separator();
+                ui.weak("— ASIO (Windows Pro Audio) —");
+                for d in asio_devs {
+                    ui.selectable_value(
+                        &mut choice,
+                        MainInputChoice::CpalDevice(d.name.clone()),
+                        format!("ASIO: {} [{}ch]", audio::display_device_name(&d.name), d.channels),
+                    );
+                }
+            }
+
+            // 6. Базовый CPAL (ALSA / WASAPI / CoreAudio)
+            let hw_devs: Vec<&DeviceInfo> = devices
+                .iter()
+                .filter(|d| {
+                    !d.is_loopback && !audio::is_jack_name(&d.name) && !audio::is_asio_name(&d.name)
+                })
+                .collect();
             if !hw_devs.is_empty() {
                 ui.separator();
                 ui.weak("— CPAL (ALSA / WASAPI — железо и XR18) —");
@@ -204,7 +293,7 @@ pub fn calib_input_label(
             }
         }
         CalibInputChoice::PulseSource(name) => format_pulse_source_label(name, pulse_sources),
-        CalibInputChoice::CpalDevice(name) => format_cpal_input_label(name, devices),
+        CalibInputChoice::CpalDevice(name) => format_device_label(name, &[], devices),
     }
 }
 

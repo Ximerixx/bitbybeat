@@ -115,10 +115,22 @@ fn dev_channels(d: &cpal::Device) -> u16 {
 /// Пустой остаток (просто `loopback:`) означает устройство вывода по умолчанию.
 pub const LOOPBACK_PREFIX: &str = "loopback:";
 
+/// Префикс нативного бэкенда PipeWire (`pw-cat`):
+/// - `pw:<node_name>` — физический источник (`Audio/Source`, вкл. 18ch XR18 без блокировки ALSA!),
+/// - `pw:sink:<node_name>` — монитор выхода (`Audio/Sink`) или отдельное приложение (`Stream/Output/Audio`).
+pub const PIPEWIRE_PREFIX: &str = "pw:";
+pub const PIPEWIRE_SINK_PREFIX: &str = "pw:sink:";
+
+/// Префикс устройств JACK / PipeWire-JACK (через `cpal::HostId::Jack`).
+pub const JACK_PREFIX: &str = "jack:";
+
+/// Префикс устройств ASIO на Windows (через `cpal::HostId::Asio`, feature `asio`).
+pub const ASIO_PREFIX: &str = "asio:";
+
 /// Умеет ли ОС отдавать вывод, если открыть устройство вывода как вход.
 ///
 /// Windows: WASAPI включает `AUDCLNT_STREAMFLAGS_LOOPBACK` прозрачно (cpal, host/wasapi).
-/// Linux: тем же занимаются monitor-источники PulseAudio ([`list_pulse_sources`]), а
+/// Linux: тем же занимаются monitor-источники PulseAudio ([`list_pulse_sources`]) и PipeWire ([`list_pipewire_nodes`]), а
 /// ALSA-устройство вывода как вход не открыть — там этот путь просто не предлагается.
 pub const fn loopback_supported() -> bool {
     cfg!(target_os = "windows")
@@ -129,25 +141,62 @@ pub fn is_loopback_name(name: &str) -> bool {
     name.starts_with(LOOPBACK_PREFIX)
 }
 
+pub fn is_pipewire_name(name: &str) -> bool {
+    name.starts_with(PIPEWIRE_PREFIX)
+}
+
+pub fn is_jack_name(name: &str) -> bool {
+    name.starts_with(JACK_PREFIX)
+}
+
+pub fn is_asio_name(name: &str) -> bool {
+    name.starts_with(ASIO_PREFIX)
+}
+
 /// Имя устройства без служебного префикса — для показа в GUI.
 pub fn display_device_name(name: &str) -> &str {
-    name.strip_prefix(LOOPBACK_PREFIX).unwrap_or(name)
+    name.strip_prefix(LOOPBACK_PREFIX)
+        .or_else(|| name.strip_prefix(PIPEWIRE_SINK_PREFIX))
+        .or_else(|| name.strip_prefix(PIPEWIRE_PREFIX))
+        .or_else(|| name.strip_prefix(JACK_PREFIX))
+        .or_else(|| name.strip_prefix(ASIO_PREFIX))
+        .unwrap_or(name)
+}
+
+/// Список активных звуковых бэкендов на этой платформе/сборке.
+pub fn available_backend_names() -> Vec<&'static str> {
+    let mut out = Vec::new();
+    for h in cpal::available_hosts() {
+        let name = h.name();
+        if !out.contains(&name) {
+            out.push(name);
+        }
+    }
+    if Command::new("pw-cat").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok() {
+        out.push("PipeWire");
+    }
+    if Command::new("parec").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok() {
+        out.push("PulseAudio");
+    }
+    out.push("File");
+    out
 }
 
 /// Входное устройство cpal с числом каналов.
 #[derive(Clone, Debug)]
 pub struct DeviceInfo {
-    /// Имя для конфига: у захвата вывода — с префиксом [`LOOPBACK_PREFIX`].
+    /// Имя для конфига: с префиксом `loopback:`, `jack:`, `asio:` или без (default host).
     pub name: String,
     pub channels: u16,
     /// Это устройство вывода, открываемое как вход (системный звук).
     pub is_loopback: bool,
 }
 
-/// Список того, что можно открыть на запись: входы плюс — где ОС умеет — выходы в режиме
-/// loopback. Monitor-источники (в PipeWire/Pulse — `*.monitor`) тоже попадают в первую группу.
+/// Список всех входных устройств `cpal` по всем доступным хостам:
+/// default host (ALSA/WASAPI/CoreAudio) + WASAPI loopback + JACK + ASIO.
 pub fn list_input_devices() -> Vec<DeviceInfo> {
     let host = cpal::default_host();
+    let default_id = host.id();
     let mut out = Vec::new();
     if let Ok(devs) = host.input_devices() {
         for d in devs {
@@ -158,7 +207,6 @@ pub fn list_input_devices() -> Vec<DeviceInfo> {
         match host.output_devices() {
             Ok(devs) => {
                 for d in devs {
-                    // У устройства вывода нет входного конфига — число каналов берём из выходного.
                     let channels = d.default_output_config().map(|c| c.channels()).unwrap_or(0);
                     out.push(DeviceInfo {
                         name: format!("{LOOPBACK_PREFIX}{}", dev_name(&d)),
@@ -170,7 +218,203 @@ pub fn list_input_devices() -> Vec<DeviceInfo> {
             Err(e) => crate::diag::warn("audio", format!("список устройств вывода: {e}")),
         }
     }
+
+    // Дополнительные профессиональные хосты cpal (JACK / PipeWire-JACK, ASIO на Windows)
+    for host_id in cpal::available_hosts() {
+        if host_id == default_id {
+            continue;
+        }
+        let prefix = match host_id {
+            #[cfg(any(target_os = "linux", feature = "jack"))]
+            cpal::HostId::Jack => JACK_PREFIX,
+            #[cfg(feature = "asio")]
+            cpal::HostId::Asio => ASIO_PREFIX,
+            _ => continue,
+        };
+        if let Ok(extra_host) = cpal::host_from_id(host_id) {
+            if let Ok(devs) = extra_host.input_devices() {
+                for d in devs {
+                    out.push(DeviceInfo {
+                        name: format!("{prefix}{}", dev_name(&d)),
+                        channels: dev_channels(&d),
+                        is_loopback: false,
+                    });
+                }
+            }
+        }
+    }
     out
+}
+
+/// Тип узла нативного PipeWire (`pw-dump Node`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PwNodeKind {
+    /// Физический вход (`Audio/Source` — микрофон, USB-микшер XR18 на 18 каналов).
+    Source,
+    /// Монитор выхода (`Audio/Sink` — системный звук с выбранного выхода).
+    Sink,
+    /// Поток отдельного приложения (`Stream/Output/Audio` — Firefox, Spotify, Reaper и т.д.).
+    AppStream,
+}
+
+/// Узел нативного PipeWire (`pw-cat` + `pw-dump`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PipeWireNode {
+    /// Имя в конфиге: `pw:<node.name>` или `pw:sink:<node.name>`.
+    pub config_key: String,
+    pub node_name: String,
+    pub description: String,
+    pub kind: PwNodeKind,
+    pub channels: u16,
+}
+
+impl PipeWireNode {
+    pub fn label(&self) -> &str {
+        if self.description.is_empty() {
+            &self.node_name
+        } else {
+            &self.description
+        }
+    }
+}
+
+/// Список аудио-узлов нативного PipeWire (`pw-dump Node`).
+/// Работает без C-зависимостей на любом современном Linux с PipeWire; на Windows тихо возвращает пустой список.
+pub fn list_pipewire_nodes() -> Vec<PipeWireNode> {
+    let res = match Command::new("pw-dump").arg("Node").output() {
+        Ok(r) => r,
+        Err(e) => {
+            crate::diag::debug("audio", format!("pw-dump недоступен: {e}"));
+            return Vec::new();
+        }
+    };
+    if !res.status.success() {
+        return Vec::new();
+    }
+    parse_pipewire_nodes(&String::from_utf8_lossy(&res.stdout))
+}
+
+/// Вытащить строковое значение JSON-поля `"key": "value"` внутри фрагмента `block`.
+fn json_str_field(block: &str, key: &str) -> Option<String> {
+    let pat = format!("\"{key}\"");
+    let pos = block.find(&pat)?;
+    let rest = &block[pos + pat.len()..];
+    let colon = rest.find(':')?;
+    let after = rest[colon + 1..].trim_start();
+    if !after.starts_with('"') {
+        return None;
+    }
+    let bytes = after.as_bytes();
+    let mut out = String::new();
+    let mut i = 1usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            out.push(bytes[i + 1] as char);
+            i += 2;
+        } else if bytes[i] == b'"' {
+            return Some(out);
+        } else {
+            // сохраняем UTF-8 через char slice
+            let ch = after[i..].chars().next()?;
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    None
+}
+
+/// Вытащить целочисленное значение JSON-поля `"key": 18` внутри фрагмента `block`.
+fn json_u16_field(block: &str, key: &str) -> Option<u16> {
+    let pat = format!("\"{key}\"");
+    let pos = block.find(&pat)?;
+    let rest = &block[pos + pat.len()..];
+    let colon = rest.find(':')?;
+    let after = rest[colon + 1..].trim_start();
+    let num_str: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+    num_str.parse::<u16>().ok()
+}
+
+/// Разобрать вывод `pw-dump Node` в список аудио-узлов (`Audio/Source`, `Audio/Sink`, `Stream/Output/Audio`).
+pub fn parse_pipewire_nodes(json_text: &str) -> Vec<PipeWireNode> {
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut esc = false;
+    let mut obj_start: Option<usize> = None;
+
+    for (idx, b) in json_text.bytes().enumerate() {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'{' => {
+                if depth == 0 {
+                    obj_start = Some(idx);
+                }
+                depth += 1;
+            }
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    if let Some(start) = obj_start.take() {
+                        let block = &json_text[start..=idx];
+                        if let Some(node) = parse_single_pw_node(block) {
+                            // Не дублируем узлы с одинаковым config_key
+                            if !out.iter().any(|n: &PipeWireNode| n.config_key == node.config_key) {
+                                out.push(node);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn parse_single_pw_node(block: &str) -> Option<PipeWireNode> {
+    let media_class = json_str_field(block, "media.class")?;
+    let kind = match media_class.as_str() {
+        "Audio/Source" => PwNodeKind::Source,
+        "Audio/Sink" => PwNodeKind::Sink,
+        "Stream/Output/Audio" => PwNodeKind::AppStream,
+        _ => return None,
+    };
+    let node_name = json_str_field(block, "node.name")?;
+    // Не показываем самого себя (bitbybeat-calib / bitbybeat) в списке приложений
+    if node_name.starts_with("bitbybeat") {
+        return None;
+    }
+    let description = json_str_field(block, "node.description")
+        .or_else(|| json_str_field(block, "application.name"))
+        .unwrap_or_else(|| node_name.clone());
+    let channels = json_u16_field(block, "audio.channels")
+        .or_else(|| json_u16_field(block, "n-output-ports"))
+        .filter(|&c| c > 0)
+        .unwrap_or(2)
+        .clamp(1, 32);
+
+    let config_key = match kind {
+        PwNodeKind::Source => format!("{PIPEWIRE_PREFIX}{node_name}"),
+        PwNodeKind::Sink | PwNodeKind::AppStream => format!("{PIPEWIRE_SINK_PREFIX}{node_name}"),
+    };
+
+    Some(PipeWireNode {
+        config_key,
+        node_name,
+        description,
+        kind,
+        channels,
+    })
 }
 
 /// Похоже ли имя на monitor/loopback-источник.
@@ -311,24 +555,21 @@ fn parse_pulse_sources(text: &str) -> Vec<PulseSource> {
     out
 }
 
-/// Бэкенд захвата: либо cpal-поток (железо), либо процесс `parec` (Pulse-источник/monitor).
+/// Бэкенд захвата: cpal (ALSA/WASAPI/JACK/ASIO), процесс `parec`/`pw-cat`, либо файловый плеер.
 /// Держится живым ради RAII (остановка потока/процесса при drop), напрямую не читается.
 #[allow(dead_code)]
 enum Backend {
     Cpal(cpal::Stream),
-    Pulse(PulseCapture),
+    Process(ProcessCapture),
+    File(FileCapture),
 }
 
-/// Найти устройство и конфиг, с которым его открывать.
-///
-/// Для loopback берётся устройство *вывода*: cpal на WASAPI сам поднимает
-/// `AUDCLNT_STREAMFLAGS_LOOPBACK`, когда output открывают через `build_input_stream`.
-/// Входного конфига у такого устройства нет, поэтому спрашиваем выходной.
+/// Найти устройство и конфиг по хосту `cpal` (вкл. `jack:`, `asio:` и Windows `loopback:`).
 fn resolve_cpal_device(
-    host: &cpal::Host,
     device_name: Option<&str>,
 ) -> Result<(cpal::Device, cpal::SupportedStreamConfig)> {
     let Some(name) = device_name else {
+        let host = cpal::default_host();
         let device = host
             .default_input_device()
             .ok_or_else(|| anyhow!("нет входного устройства по умолчанию"))?;
@@ -336,6 +577,53 @@ fn resolve_cpal_device(
         return Ok((device, cfg));
     };
 
+    if is_jack_name(name) {
+        #[cfg(any(target_os = "linux", feature = "jack"))]
+        {
+            let host = cpal::host_from_id(cpal::HostId::Jack)
+                .map_err(|e| anyhow!("бэкенд JACK недоступен: {e}"))?;
+            let target = display_device_name(name);
+            let device = if target.is_empty() {
+                host.default_input_device()
+                    .ok_or_else(|| anyhow!("нет входного устройства JACK по умолчанию"))?
+            } else {
+                host.input_devices()?
+                    .find(|d| dev_name(d) == target)
+                    .ok_or_else(|| anyhow!("JACK устройство не найдено: {target}"))?
+            };
+            let cfg = device.default_input_config()?;
+            return Ok((device, cfg));
+        }
+        #[cfg(not(any(target_os = "linux", feature = "jack")))]
+        {
+            return Err(anyhow!("бэкенд JACK не собран (соберите с --features jack)"));
+        }
+    }
+
+    if is_asio_name(name) {
+        #[cfg(feature = "asio")]
+        {
+            let host = cpal::host_from_id(cpal::HostId::Asio)
+                .map_err(|e| anyhow!("бэкенд ASIO недоступен: {e}"))?;
+            let target = display_device_name(name);
+            let device = if target.is_empty() {
+                host.default_input_device()
+                    .ok_or_else(|| anyhow!("нет входного устройства ASIO по умолчанию"))?
+            } else {
+                host.input_devices()?
+                    .find(|d| dev_name(d) == target)
+                    .ok_or_else(|| anyhow!("ASIO устройство не найдено: {target}"))?
+            };
+            let cfg = device.default_input_config()?;
+            return Ok((device, cfg));
+        }
+        #[cfg(not(feature = "asio"))]
+        {
+            return Err(anyhow!("бэкенд ASIO не собран (на Windows соберите с --features asio)"));
+        }
+    }
+
+    let host = cpal::default_host();
     if !is_loopback_name(name) {
         let device = host
             .input_devices()?
@@ -347,7 +635,7 @@ fn resolve_cpal_device(
 
     if !loopback_supported() {
         return Err(anyhow!(
-            "захват системного вывода недоступен на этой ОС — выберите monitor-источник PulseAudio"
+            "захват системного вывода недоступен на этой ОС — выберите monitor-источник PipeWire или PulseAudio"
         ));
     }
     let target = display_device_name(name);
@@ -364,18 +652,31 @@ fn resolve_cpal_device(
     Ok((device, cfg))
 }
 
-/// Захват через утилиту `parec` — надёжный путь для Pulse-мониторов в обход cpal/ALSA-плагина
-/// `pulse` (который в cpal 0.15 паникует на htstamp). См. md_plans/11.
-struct PulseCapture {
+/// Захват через внешний процесс (`parec` или нативный `pw-cat`).
+struct ProcessCapture {
     child: Child,
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
-impl Drop for PulseCapture {
+impl Drop for ProcessCapture {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         let _ = self.child.kill();
         let _ = self.child.wait();
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Реалтайм-подача аудиофайла (`Source::File`) по кругу со скоростью 48 кГц.
+struct FileCapture {
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+impl Drop for FileCapture {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -394,8 +695,10 @@ pub struct AudioInput {
 impl AudioInput {
     /// Открыть источник и пушить моно-сэмплы в `producer`.
     ///
-    /// Если задан `pulse_source` — захватываем его через `parec` (в т.ч. `.monitor` системного
-    /// выхода, md_plans/10 R6). Иначе — cpal (ALSA-устройство или default).
+    /// Приоритет:
+    /// 1. `pulse_source` → `parec` (PulseAudio/pipewire-pulse, моно),
+    /// 2. `device` с префиксом `pw:` / `pw:sink:` → нативный `pw-cat` (многоканальный с `channels_pick`!),
+    /// 3. иначе → `cpal` (ALSA/WASAPI/CoreAudio, `jack:`, `asio:`, Windows `loopback:`).
     pub fn open(
         device_name: Option<&str>,
         pulse_source: Option<&str>,
@@ -405,7 +708,180 @@ impl AudioInput {
         if let Some(src) = pulse_source {
             return Self::open_pulse(src, producer);
         }
+        if let Some(dev) = device_name {
+            if is_pipewire_name(dev) {
+                return Self::open_pipewire(dev, channels_pick, producer);
+            }
+        }
         Self::open_cpal(device_name, channels_pick, producer)
+    }
+
+    /// Открыть аудиофайл (`.wav`, `.mp3`, `.flac`, `.ogg`) и подавать его в реальном времени по кругу.
+    pub fn open_file(path: &str, mut producer: HeapProd<f32>) -> Result<Self> {
+        let p = std::path::Path::new(path);
+        if path.trim().is_empty() || !p.is_file() {
+            return Err(anyhow!("аудиофайл не найден: '{path}'"));
+        }
+        let samples = crate::calib::wav_io::load_audio_mono_48k(p)?;
+        if samples.is_empty() {
+            return Err(anyhow!("аудиофайл пустой: '{path}'"));
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop2 = Arc::clone(&stop);
+        let sr = crate::calib::manifest::CALIB_SAMPLE_RATE;
+        let handle = std::thread::spawn(move || {
+            const CHUNK: usize = 256;
+            let step = std::time::Duration::from_secs_f64(CHUNK as f64 / sr as f64);
+            let mut pos = 0usize;
+            let mut next = std::time::Instant::now() + step;
+            while !stop2.load(Ordering::Relaxed) {
+                for _ in 0..CHUNK {
+                    let _ = producer.try_push(samples[pos]);
+                    pos += 1;
+                    if pos >= samples.len() {
+                        pos = 0;
+                    }
+                }
+                let now = std::time::Instant::now();
+                if next > now {
+                    std::thread::sleep(next - now);
+                } else if now - next > step * 8 {
+                    next = now;
+                }
+                next += step;
+            }
+        });
+
+        let label = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(path);
+        Ok(Self {
+            _backend: Backend::File(FileCapture {
+                stop,
+                handle: Some(handle),
+            }),
+            sample_rate: sr as f32,
+            channels: 1,
+            device_name: format!("file:{label}"),
+        })
+    }
+
+    /// Нативный захват PipeWire через `pw-cat --record --raw` с полной поддержкой многоканальности (`channels_pick`)
+    /// и захвата отдельных приложений / выходов (`pw:sink:...`).
+    fn open_pipewire(
+        spec: &str,
+        channels_pick: &[usize],
+        mut producer: HeapProd<f32>,
+    ) -> Result<Self> {
+        let (is_sink, target) = if let Some(rest) = spec.strip_prefix(PIPEWIRE_SINK_PREFIX) {
+            (true, rest)
+        } else {
+            (false, spec.strip_prefix(PIPEWIRE_PREFIX).unwrap_or(spec))
+        };
+
+        // Узнаём реальное число каналов узла из pw-dump (для XR18 будет 18, для обычных 2).
+        let ch: usize = list_pipewire_nodes()
+            .into_iter()
+            .find(|n| n.node_name == target)
+            .map(|n| n.channels as usize)
+            .unwrap_or(2)
+            .clamp(1, 32);
+
+        let picks: Vec<usize> = channels_pick.iter().copied().filter(|&i| i < ch).collect();
+
+        let mut cmd = Command::new("pw-cat");
+        cmd.args([
+            "-r",
+            "--raw",
+            "--format",
+            "f32",
+            "--rate",
+            &PULSE_RATE.to_string(),
+            "--channels",
+            &ch.to_string(),
+            "--latency",
+            "10ms",
+        ]);
+        if is_sink {
+            cmd.args(["-P", "stream.capture.sink=true"]);
+        }
+        if !target.is_empty() {
+            cmd.args(["--target", target]);
+        }
+        cmd.arg("-")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| anyhow!("не удалось запустить pw-cat (PipeWire): {e}"))?;
+        let mut stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow!("нет stdout у pw-cat"))?;
+        let stderr = child.stderr.take();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop2 = stop.clone();
+        let handle = std::thread::spawn(move || {
+            let mut buf = [0u8; 8192];
+            let frame_bytes = ch * 4;
+            let mut carry: Vec<u8> = Vec::with_capacity(frame_bytes * 4);
+            let mut frame_f32 = vec![0.0f32; ch];
+            let mut read_err: Option<String> = None;
+            while !stop2.load(Ordering::Relaxed) {
+                match stdout.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        carry.extend_from_slice(&buf[..n]);
+                        let full = (carry.len() / frame_bytes) * frame_bytes;
+                        let mut i = 0;
+                        while i < full {
+                            for (c, slot) in frame_f32.iter_mut().enumerate() {
+                                let o = i + c * 4;
+                                *slot = f32::from_le_bytes([
+                                    carry[o],
+                                    carry[o + 1],
+                                    carry[o + 2],
+                                    carry[o + 3],
+                                ]);
+                            }
+                            let _ = producer.try_push(mono_pick_map(&frame_f32, &picks, |s| s));
+                            i += frame_bytes;
+                        }
+                        carry.drain(..full);
+                    }
+                    Err(e) => {
+                        read_err = Some(e.to_string());
+                        break;
+                    }
+                }
+            }
+            if !stop2.load(Ordering::Relaxed) {
+                let mut err_text = String::new();
+                if let Some(mut err_pipe) = stderr {
+                    let _ = err_pipe.read_to_string(&mut err_text);
+                }
+                let msg = err_text.trim();
+                if !msg.is_empty() {
+                    crate::diag::error("audio", format!("pw-cat завершился: {msg}"));
+                } else if let Some(re) = read_err {
+                    crate::diag::error("audio", format!("pw-cat ошибка чтения: {re}"));
+                }
+            }
+        });
+
+        Ok(Self {
+            _backend: Backend::Process(ProcessCapture {
+                child,
+                stop,
+                handle: Some(handle),
+            }),
+            sample_rate: PULSE_RATE as f32,
+            channels: ch as u16,
+            device_name: spec.to_string(),
+        })
     }
 
     /// Захват Pulse-источника через `parec` (float32le, mono).
@@ -470,20 +946,19 @@ impl AudioInput {
         });
 
         Ok(Self {
-            _backend: Backend::Pulse(PulseCapture { child, stop, handle: Some(handle) }),
+            _backend: Backend::Process(ProcessCapture { child, stop, handle: Some(handle) }),
             sample_rate: PULSE_RATE as f32,
             channels: 1,
             device_name: format!("pulse:{source}"),
         })
     }
 
-    /// Захват cpal-устройства (микрофон/линейный вход, либо системный вывод в режиме loopback).
+    /// Захват cpal-устройства (ALSA/WASAPI/JACK/ASIO, либо системный вывод в режиме loopback).
     /// `channels_pick` — индексы каналов для анализа; пусто = даунмикс всех в моно.
     fn open_cpal(device_name: Option<&str>, channels_pick: &[usize], producer: HeapProd<f32>) -> Result<Self> {
-        let host = cpal::default_host();
-        let (device, supported) = resolve_cpal_device(&host, device_name)?;
+        let (device, supported) = resolve_cpal_device(device_name)?;
         let name = device_name
-            .filter(|n| is_loopback_name(n))
+            .filter(|n| is_loopback_name(n) || is_jack_name(n) || is_asio_name(n))
             .map(|n| n.to_string())
             .unwrap_or_else(|| dev_name(&device));
         let sample_rate = supported.sample_rate() as f32; // 0.18: SampleRate = u32
@@ -717,5 +1192,62 @@ Sink #106
         assert_eq!(got[0].name, "alsa_output.pci-0000_00_1f.3.analog-stereo");
         assert_eq!(got[0].label(), "Built-in Audio Analog Stereo");
         assert_eq!(got[1].label(), "X18/XR18 Pro");
+    }
+
+    #[test]
+    fn parses_pipewire_nodes_for_xr18_sink_and_app_stream() {
+        let sample = r#"[
+          {
+            "id": 48,
+            "type": "PipeWire:Interface:Node",
+            "info": {
+              "props": {
+                "media.class": "Audio/Sink",
+                "audio.channels": 2,
+                "node.name": "alsa_output.pci-0000_00_1f.3.analog-stereo",
+                "node.description": "Built-in Audio Analog Stereo"
+              }
+            }
+          },
+          {
+            "id": 53,
+            "type": "PipeWire:Interface:Node",
+            "info": {
+              "props": {
+                "media.class": "Audio/Source",
+                "audio.channels": 18,
+                "node.name": "alsa_input.usb-BEHRINGER_X18_XR18.pro-input-0",
+                "node.description": "X18/XR18 Pro 18ch"
+              }
+            }
+          },
+          {
+            "id": 99,
+            "type": "PipeWire:Interface:Node",
+            "info": {
+              "props": {
+                "media.class": "Stream/Output/Audio",
+                "audio.channels": 2,
+                "node.name": "Firefox",
+                "application.name": "Firefox"
+              }
+            }
+          }
+        ]"#;
+        let nodes = parse_pipewire_nodes(sample);
+        assert_eq!(nodes.len(), 3);
+        assert_eq!(nodes[0].kind, PwNodeKind::Sink);
+        assert_eq!(
+            nodes[0].config_key,
+            "pw:sink:alsa_output.pci-0000_00_1f.3.analog-stereo"
+        );
+        assert_eq!(nodes[1].kind, PwNodeKind::Source);
+        assert_eq!(nodes[1].channels, 18);
+        assert_eq!(
+            nodes[1].config_key,
+            "pw:alsa_input.usb-BEHRINGER_X18_XR18.pro-input-0"
+        );
+        assert_eq!(nodes[2].kind, PwNodeKind::AppStream);
+        assert_eq!(nodes[2].label(), "Firefox");
     }
 }

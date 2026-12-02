@@ -32,8 +32,15 @@ anyhow = "1"
 
 [features]
 default = []
-# Файловый вход — низкий приоритет (тяжёлые декодеры), см. md_plans/10 R6
+# Файловый вход включён нативно (WAV + ffmpeg для MP3/FLAC); оставлено для совместимости с флагами.
 file-input = []
+# Профессиональные low-latency бэкенды через cpal:
+jack = ["cpal/jack"]
+asio = ["cpal/asio"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# На Linux включаем JACK/PipeWire-JACK из коробки (работает с Patchbay / qpwgraph / Helvum).
+cpal = { version = "0.18", features = ["jack"] }
 
 [profile.release]
 opt-level = 3

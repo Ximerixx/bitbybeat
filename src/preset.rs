@@ -12,6 +12,7 @@ pub struct AudioInputKey {
     pub device: Option<String>,
     pub pulse_source: Option<String>,
     pub channels_pick: Vec<usize>,
+    pub file_path: Option<String>,
 }
 
 impl From<&InputCfg> for AudioInputKey {
@@ -21,6 +22,7 @@ impl From<&InputCfg> for AudioInputKey {
             device: i.device.clone(),
             pulse_source: i.pulse_source.clone(),
             channels_pick: i.channels_pick.clone(),
+            file_path: i.file_path.clone(),
         }
     }
 }
