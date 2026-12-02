@@ -1,7 +1,7 @@
 //! Централизованный лог: ring-buffer + флаги для GUI (диалог ошибок OSC, консоль).
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
@@ -57,6 +57,7 @@ pub struct LogEntry {
 pub struct LogBus {
     entries: Mutex<VecDeque<LogEntry>>,
     max_entries: usize,
+    version: AtomicU64,
     /// Показать модальный диалог с последней OSC-ошибкой.
     pub osc_error_dialog: AtomicBool,
     osc_error_msg: Mutex<Option<String>>,
@@ -67,6 +68,7 @@ impl LogBus {
         Arc::new(Self {
             entries: Mutex::new(VecDeque::with_capacity(max_entries.min(512))),
             max_entries,
+            version: AtomicU64::new(0),
             osc_error_dialog: AtomicBool::new(false),
             osc_error_msg: Mutex::new(None),
         })
@@ -93,6 +95,7 @@ impl LogBus {
             target: target.into(),
             message: msg,
         });
+        self.version.fetch_add(1, Ordering::Release);
     }
 
     pub fn take_osc_error_dialog(&self) -> Option<String> {
@@ -109,6 +112,13 @@ impl LogBus {
 
     pub fn clear(&self) {
         lock_or_recover(&self.entries, "entries").clear();
+        self.version.fetch_add(1, Ordering::Release);
+    }
+
+    /// Монотонная версия журнала (растёт на каждом `push` и `clear`).
+    #[allow(dead_code)] // используется кешем консоли в gui.rs на шаге интеграции
+    pub fn version(&self) -> u64 {
+        self.version.load(Ordering::Acquire)
     }
 }
 
@@ -225,5 +235,17 @@ mod tests {
 
         bus.push(LogLevel::Info, "after", "still works");
         assert!(bus.snapshot().iter().any(|e| e.target == "after"));
+    }
+
+    #[test]
+    fn version_increments_on_push_and_clear() {
+        let bus = LogBus::new(4);
+        assert_eq!(bus.version(), 0);
+        bus.push(LogLevel::Info, "t", "m1");
+        assert_eq!(bus.version(), 1);
+        bus.push(LogLevel::Warning, "t", "m2");
+        assert_eq!(bus.version(), 2);
+        bus.clear();
+        assert_eq!(bus.version(), 3);
     }
 }
