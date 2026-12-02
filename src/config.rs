@@ -208,6 +208,7 @@ impl Default for LagCfg {
 
 // band config
 
+#[allow(clippy::enum_variant_names)] // имена вариантов завязаны на RON-пресеты
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FilterKind { LowPass, BandPass, HighPass }
 

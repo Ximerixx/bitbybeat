@@ -444,8 +444,7 @@ mod tests {
         })
         .join();
 
-        let mut m = Metrics::default();
-        m.sample_rate = 44100.0;
+        let m = Metrics { sample_rate: 44100.0, ..Default::default() };
         buf.publish(m);
 
         let mut dst = Metrics::default();
@@ -527,8 +526,7 @@ mod tests {
         })
         .join();
 
-        let mut cfg = Config::default();
-        cfg.osc_rate_hz = 90.0;
+        let cfg = Config { osc_rate_hz: 90.0, ..Default::default() };
         handle.store(cfg);
         assert_eq!(handle.load().osc_rate_hz, 90.0);
         assert_eq!(handle.version(), 1);
@@ -577,8 +575,7 @@ mod tests {
     fn double_buffer_returns_latest_published_metrics() {
         let buf = MetricsDoubleBuffer::new();
         for sr in [8000.0, 16000.0, 44100.0] {
-            let mut m = Metrics::default();
-            m.sample_rate = sr;
+            let m = Metrics { sample_rate: sr, ..Default::default() };
             buf.publish(m);
             let mut dst = Metrics::default();
             buf.copy_latest(&mut dst);

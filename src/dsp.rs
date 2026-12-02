@@ -43,10 +43,10 @@ impl BandBank {
         let mut acc = [0.0f32; 3];
 
         for &x in mono {
-            for i in 0..3 {
-                if cfgs.get(i).is_some_and(|c| c.active) {
-                    let f = self.processors[i].filter_sample(x);
-                    acc[i] += f * f;
+            for ((slot, proc), cfg) in acc.iter_mut().zip(&mut self.processors).zip(cfgs.iter()) {
+                if cfg.active {
+                    let f = proc.filter_sample(x);
+                    *slot += f * f;
                 }
             }
         }

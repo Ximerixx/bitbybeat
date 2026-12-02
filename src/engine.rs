@@ -673,41 +673,43 @@ fn run(shared: Arc<Shared>) {
         shared.osc_out.publish(snapshot);
 
         let n = pipeline.spectrum.mags.len().min(SPECTRUM_DRAW_BINS);
-        let mut metrics = Metrics::default();
-        metrics.device_name = audio
-            .as_ref()
-            .map(|a| a.device_name.clone())
-            .unwrap_or_else(|| "-".into());
-        metrics.sample_rate = sample_rate;
-        metrics.raw_input_rms = out.raw_input_rms;
-        metrics.input_rms = out.input_rms;
-        metrics.band_levels = out.levels;
-        metrics.band_rms = out.brms;
-        metrics.kick = out.kick;
-        metrics.snare = out.snare;
-        metrics.rythm = out.rythm;
-        metrics.kick_env = out.kick_env;
-        metrics.snare_env = out.snare_env;
-        metrics.rythm_env = out.rythm_env;
-        metrics.control = out.ctl;
-        metrics.centroid = out.centroid;
-        metrics.fms = out.fms;
-        metrics.sms = out.sms;
-        metrics.flux = out.flux;
-        metrics.detect = [out.brms[0], out.brms[2], out.flux_norm];
-        metrics.detect_thr = out.detect_thr;
-        metrics.dsp_rms = out.dsp_rms;
-        metrics.beat_phase = out.beat_phase;
-        metrics.kick_bar_pos = out.kick_bar_pos;
-        metrics.snare_bar_pos = out.snare_bar_pos;
-        metrics.compute_frame_id = frame_id;
+        let mut metrics = Metrics {
+            device_name: audio
+                .as_ref()
+                .map(|a| a.device_name.clone())
+                .unwrap_or_else(|| "-".into()),
+            sample_rate,
+            raw_input_rms: out.raw_input_rms,
+            input_rms: out.input_rms,
+            band_levels: out.levels,
+            band_rms: out.brms,
+            kick: out.kick,
+            snare: out.snare,
+            rythm: out.rythm,
+            kick_env: out.kick_env,
+            snare_env: out.snare_env,
+            rythm_env: out.rythm_env,
+            control: out.ctl,
+            centroid: out.centroid,
+            fms: out.fms,
+            sms: out.sms,
+            flux: out.flux,
+            detect: [out.brms[0], out.brms[2], out.flux_norm],
+            detect_thr: out.detect_thr,
+            dsp_rms: out.dsp_rms,
+            beat_phase: out.beat_phase,
+            kick_bar_pos: out.kick_bar_pos,
+            snare_bar_pos: out.snare_bar_pos,
+            compute_frame_id: frame_id,
+            spectrum_len: n,
+            osc_channels,
+            ringbuf_fill: ring_fill,
+            compute_dt_ms: loop_start.elapsed().as_secs_f32() * 1000.0,
+            ..Default::default()
+        };
         if n > 0 {
             metrics.spectrum[..n].copy_from_slice(&pipeline.spectrum.mags[..n]);
         }
-        metrics.spectrum_len = n;
-        metrics.osc_channels = osc_channels;
-        metrics.ringbuf_fill = ring_fill;
-        metrics.compute_dt_ms = loop_start.elapsed().as_secs_f32() * 1000.0;
         shared.metrics.publish(metrics);
 
         let now = Instant::now();

@@ -141,9 +141,7 @@ mod tests {
     use super::*;
 
     fn cfg_with_rate(hz: f32) -> Config {
-        let mut c = Config::default();
-        c.osc_rate_hz = hz;
-        c
+        Config { osc_rate_hz: hz, ..Default::default() }
     }
 
     #[test]
@@ -248,8 +246,7 @@ mod tests {
     #[test]
     fn audio_key_ignores_fields_that_do_not_need_a_restart() {
         let mut a = InputCfg::default();
-        let mut b = InputCfg::default();
-        b.prefer_monitor = !a.prefer_monitor;
+        let b = InputCfg { prefer_monitor: !a.prefer_monitor, ..Default::default() };
         assert_eq!(AudioInputKey::from(&a), AudioInputKey::from(&b));
 
         a.device = Some("hw:1".into());
