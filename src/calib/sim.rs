@@ -5,10 +5,11 @@
 //! 2. `simulate_detectors` — прогоняет `Controller` + 3 `BeatDetector` по готовым фичам за ~10 мкс!
 
 use super::manifest::ReferenceProfile;
-use crate::config::{BandCfg, Config, DetectorCfg};
+use crate::config::{BandCfg, Config, DetectorCfg, DetectorMode};
 use crate::control::Controller;
 use crate::detect::BeatDetector;
 use crate::dsp::{rms_power, BandBank, SmoothFilter, Spectrum};
+use crate::onset::{MedianParams, MedianPeakDetector, SuperFluxAnalyzer};
 
 pub const SIM_HOP_SIZE: usize = 256;
 pub const SIM_FFT_SIZE: usize = 1024;
@@ -29,6 +30,10 @@ pub struct HopFeature {
     pub energy: f32,
     /// Нормализованный `flux_norm` (0..1) как в `engine.rs`.
     pub flux_norm: f32,
+    /// Сырые транзиентные ODF из `SuperFluxAnalyzer` (FFT 2048).
+    pub sf_kick: f32,
+    pub sf_snare: f32,
+    pub sf_rythm: f32,
 }
 
 /// Результат симуляции детекторов по всему буферу: времена фронтов `0 -> 1` (в секундах).
@@ -76,6 +81,7 @@ pub fn extract_hop_features(mono: &[f32], sr: f32, cfg: &Config) -> Vec<HopFeatu
 
     let mut bank = BandBank::new(&unit_bands, sr);
     let mut spectrum = Spectrum::new(SIM_FFT_SIZE);
+    let mut superflux = SuperFluxAnalyzer::new(sr);
     let mut flux_peak = 1e-6f32;
     let mut hop_buf = [0.0f32; SIM_HOP_SIZE];
     let mut out = Vec::with_capacity(n_hops);
@@ -94,6 +100,7 @@ pub fn extract_hop_features(mono: &[f32], sr: f32, cfg: &Config) -> Vec<HopFeatu
 
         let (raw_brms, _) = bank.process_frame(&hop_buf, &unit_bands, [1.0; 3], false, hop_dt);
         spectrum.push_block(&hop_buf);
+        let sf = superflux.process_hop(&hop_buf, cfg.detection.kick_hi_hz);
 
         flux_peak = (flux_peak * peak_decay).max(spectrum.flux).max(1e-6);
         let flux_norm = (spectrum.flux / flux_peak).clamp(0.0, 1.0);
@@ -105,18 +112,30 @@ pub fn extract_hop_features(mono: &[f32], sr: f32, cfg: &Config) -> Vec<HopFeatu
             centroid_bins: spectrum.centroid_bins,
             energy: spectrum.energy,
             flux_norm,
+            sf_kick: sf.kick_odf,
+            sf_snare: sf.snare_odf,
+            sf_rythm: sf.rythm_odf,
         });
     }
     out
 }
 
-/// Быстрая симуляция `Controller + BeatDetector` (идентично `engine.rs`) по предвычисленным хопам.
+/// Быстрая симуляция детекторов (идентично `engine.rs`: ClassicRms или TransientSuperFlux + Silence Gate).
 pub fn simulate_detectors(features: &[HopFeature], sr: f32, cfg: &Config) -> SimDetections {
     let hop_dt = SIM_HOP_SIZE as f32 / sr.max(1.0);
     let mut ctl = Controller::default();
     let mut kick_det = BeatDetector::default();
     let mut snare_det = BeatDetector::default();
     let mut rythm_det = BeatDetector::default();
+    let mut sf_kick = MedianPeakDetector::default();
+    let mut sf_snare = MedianPeakDetector::default();
+    let mut sf_rythm = MedianPeakDetector::default();
+
+    let silence_lin = if cfg.detection.silence_gate_enabled {
+        10f32.powf(cfg.detection.silence_gate_db.clamp(-90.0, -10.0) / 20.0)
+    } else {
+        0.0
+    };
 
     let mut kd = cfg.detectors.first().cloned().unwrap_or_else(|| DetectorCfg {
         name: "kick".into(),
@@ -149,7 +168,6 @@ pub fn simulate_detectors(features: &[HopFeature], sr: f32, cfg: &Config) -> Sim
         trigger_hold_s: 0.05,
     });
 
-    // Для детекции фронтов в симуляции отключаем trigger_hold, т.к. нам нужен момент самого удара.
     kd.trigger_hold_enabled = false;
     sd.trigger_hold_enabled = false;
     let mut rd_eval = rd;
@@ -159,15 +177,70 @@ pub fn simulate_detectors(features: &[HopFeature], sr: f32, cfg: &Config) -> Sim
     let high_pre = cfg.bands.get(2).map(|b| b.pregain).unwrap_or(4.0);
 
     let mut out = SimDetections::default();
+    let mut silence_timer_s = 0.0f32;
     for f in features {
+        let silenced = if cfg.detection.silence_gate_enabled && f.input_rms < silence_lin {
+            silence_timer_s += hop_dt;
+            silence_timer_s >= 0.15
+        } else {
+            silence_timer_s = 0.0;
+            false
+        };
         let c = ctl.step(f.input_rms, &cfg.control, hop_dt);
         if cfg.control.enabled {
             kd.threshold = c.kick_thresh;
             sd.threshold = c.snare_thresh;
         }
-        let k = kick_det.process(f.band_raw_rms[0] * low_pre, &kd, hop_dt);
-        let s = snare_det.process(f.band_raw_rms[2] * high_pre, &sd, hop_dt);
-        let r = rythm_det.process(f.flux_norm, &rd_eval, hop_dt);
+        let (k, s, r) = match cfg.detection.mode {
+            DetectorMode::ClassicRms => {
+                let kv = if silenced { 0.0 } else { f.band_raw_rms[0] * low_pre };
+                let sv = if silenced { 0.0 } else { f.band_raw_rms[2] * high_pre };
+                let rv = if silenced { 0.0 } else { f.flux_norm };
+                (
+                    kick_det.process(kv, &kd, hop_dt),
+                    snare_det.process(sv, &sd, hop_dt),
+                    rythm_det.process(rv, &rd_eval, hop_dt),
+                )
+            }
+            DetectorMode::TransientSuperFlux => {
+                let win = cfg.detection.median_window_s;
+                (
+                    sf_kick.process(
+                        f.sf_kick,
+                        MedianParams {
+                            alpha: cfg.detection.kick_alpha,
+                            floor: cfg.detection.kick_floor,
+                            window_s: win,
+                        },
+                        &kd,
+                        hop_dt,
+                        silenced,
+                    ),
+                    sf_snare.process(
+                        f.sf_snare,
+                        MedianParams {
+                            alpha: cfg.detection.snare_alpha,
+                            floor: cfg.detection.snare_floor,
+                            window_s: win,
+                        },
+                        &sd,
+                        hop_dt,
+                        silenced,
+                    ),
+                    sf_rythm.process(
+                        f.sf_rythm,
+                        MedianParams {
+                            alpha: cfg.detection.rythm_alpha,
+                            floor: cfg.detection.rythm_floor,
+                            window_s: win,
+                        },
+                        &rd_eval,
+                        hop_dt,
+                        silenced,
+                    ),
+                )
+            }
+        };
 
         if k.1 > 0.5 {
             out.kick_times.push(f.t_s);

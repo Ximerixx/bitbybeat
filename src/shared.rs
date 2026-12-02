@@ -72,6 +72,9 @@ pub struct Metrics {
     pub detect_thr: [f32; 3],
     pub dsp_rms: f32,
     pub beat_phase: f32,
+    pub bpm: f32,
+    pub bpm_confidence: f32,
+    pub silenced: bool,
     /// Позиция в такте 4 (1..4), 0 если ещё не было ударов.
     pub kick_bar_pos: u32,
     pub snare_bar_pos: u32,
@@ -119,6 +122,9 @@ impl Default for Metrics {
             detect_thr: [0.0; 3],
             dsp_rms: 0.0,
             beat_phase: 0.0,
+            bpm: 120.0,
+            bpm_confidence: 0.0,
+            silenced: false,
             kick_bar_pos: 0,
             snare_bar_pos: 0,
             compute_frame_id: 0,
@@ -162,6 +168,9 @@ impl Metrics {
         dst.detect_thr = self.detect_thr;
         dst.dsp_rms = self.dsp_rms;
         dst.beat_phase = self.beat_phase;
+        dst.bpm = self.bpm;
+        dst.bpm_confidence = self.bpm_confidence;
+        dst.silenced = self.silenced;
         dst.kick_bar_pos = self.kick_bar_pos;
         dst.snare_bar_pos = self.snare_bar_pos;
         dst.compute_frame_id = self.compute_frame_id;

@@ -1,13 +1,15 @@
 //! Worker-движок: audio-callback → кольцо → обработка на control-rate → метрики + OSC.
 
 use crate::audio::AudioInput;
-use crate::config::Source;
+use crate::config::{DetectorMode, Source};
 use crate::control::Controller;
 use crate::detect::{BeatDetector, CounterBank};
 use crate::dsp::{rms_power, BandBank, Spectrum};
 use crate::diag;
+use crate::onset::{MedianParams, MedianPeakDetector, SuperFluxAnalyzer};
 use crate::osc_map::{build_snapshot, AnalysisFrame, TriggerState};
 use crate::shared::{Metrics, Shared, SPECTRUM_DRAW_BINS};
+use crate::tempo::BpmPllTracker;
 use ringbuf::traits::{Consumer, Observer, Split};
 use ringbuf::HeapRb;
 use std::sync::atomic::Ordering;
@@ -143,7 +145,12 @@ struct HeldTickState {
     fms: f32,
     sms: f32,
     flux_norm: f32,
+    detect_val: [f32; 3],
+    detect_thr: [f32; 3],
     beat_phase: f32,
+    bpm: f32,
+    bpm_confidence: f32,
+    silenced: bool,
     kick_bar_pos: u32,
     snare_bar_pos: u32,
 }
@@ -164,11 +171,16 @@ struct TickOutput {
     fms: f32,
     sms: f32,
     flux: f32,
+    #[allow(dead_code)]
     flux_norm: f32,
+    detect_val: [f32; 3],
     detect_thr: [f32; 3],
     triggers_kick: (f32, f32, f32),
     triggers_snare: (f32, f32, f32),
     beat_phase: f32,
+    bpm: f32,
+    bpm_confidence: f32,
+    silenced: bool,
     kick_bar_pos: u32,
     snare_bar_pos: u32,
     dsp_rms: f32,
@@ -179,6 +191,11 @@ struct DspPipeline {
     kick_det: BeatDetector,
     snare_det: BeatDetector,
     rythm_det: BeatDetector,
+    superflux: SuperFluxAnalyzer,
+    sf_kick: MedianPeakDetector,
+    sf_snare: MedianPeakDetector,
+    sf_rythm: MedianPeakDetector,
+    bpm_tracker: BpmPllTracker,
     kick_counts: CounterBank,
     snare_counts: CounterBank,
     controller: Controller,
@@ -187,6 +204,7 @@ struct DspPipeline {
     sms_smooth: crate::dsp::SmoothFilter,
     accum: Vec<f32>,
     flux_peak: f32,
+    silence_timer_s: f32,
     kick_env: f32,
     snare_env: f32,
     rythm_env: f32,
@@ -200,6 +218,11 @@ impl DspPipeline {
             kick_det: BeatDetector::default(),
             snare_det: BeatDetector::default(),
             rythm_det: BeatDetector::default(),
+            superflux: SuperFluxAnalyzer::new(sample_rate),
+            sf_kick: MedianPeakDetector::default(),
+            sf_snare: MedianPeakDetector::default(),
+            sf_rythm: MedianPeakDetector::default(),
+            bpm_tracker: BpmPllTracker::default(),
             kick_counts: CounterBank::default(),
             snare_counts: CounterBank::default(),
             controller: Controller::default(),
@@ -208,6 +231,7 @@ impl DspPipeline {
             sms_smooth: crate::dsp::SmoothFilter::default(),
             accum: Vec::with_capacity(MAX_ACCUM_SAMPLES),
             flux_peak: 1e-6,
+            silence_timer_s: 0.0,
             kick_env: 0.0,
             snare_env: 0.0,
             rythm_env: 0.0,
@@ -220,9 +244,16 @@ impl DspPipeline {
         self.kick_det = BeatDetector::default();
         self.snare_det = BeatDetector::default();
         self.rythm_det = BeatDetector::default();
+        self.superflux.set_sample_rate(sample_rate);
+        self.superflux.reset();
+        self.sf_kick.reset();
+        self.sf_snare.reset();
+        self.sf_rythm.reset();
+        self.bpm_tracker.reset();
         self.kick_counts = CounterBank::default();
         self.snare_counts = CounterBank::default();
         self.accum.clear();
+        self.silence_timer_s = 0.0;
         self.kick_env = 0.0;
         self.snare_env = 0.0;
         self.rythm_env = 0.0;
@@ -308,7 +339,12 @@ impl DspPipeline {
                 fms,
                 sms,
                 flux_norm,
+                detect_val: [brms[0], brms[2], flux_norm],
+                detect_thr: [kd.threshold, sd.threshold, rd.threshold],
                 beat_phase,
+                bpm: self.bpm_tracker.bpm,
+                bpm_confidence: 0.0,
+                silenced: true,
                 kick_bar_pos: self.kick_counts.c4.count(),
                 snare_bar_pos: self.snare_counts.c4.count(),
             };
@@ -330,10 +366,14 @@ impl DspPipeline {
                 sms,
                 flux: self.spectrum.flux,
                 flux_norm,
-                detect_thr: [kd.threshold, sd.threshold, rd.threshold],
+                detect_val: self.held.detect_val,
+                detect_thr: self.held.detect_thr,
                 triggers_kick,
                 triggers_snare,
                 beat_phase,
+                bpm: self.bpm_tracker.bpm,
+                bpm_confidence: 0.0,
+                silenced: true,
                 kick_bar_pos: self.held.kick_bar_pos,
                 snare_bar_pos: self.held.snare_bar_pos,
                 dsp_rms,
@@ -356,9 +396,10 @@ impl DspPipeline {
             if !(rd.trigger_hold_enabled && rd.trigger_hold_s > 0.0) {
                 self.held.rythm_trig = 0.0;
             }
-            if cfg.control.enabled {
+            if cfg.control.enabled && cfg.detection.mode == DetectorMode::ClassicRms {
                 kd.threshold = self.held.ctl.kick_thresh;
                 sd.threshold = self.held.ctl.snare_thresh;
+                self.held.detect_thr = [kd.threshold, sd.threshold, rd.threshold];
             }
 
             let dsp_rms = if cfg.dsp_rmspower {
@@ -384,19 +425,29 @@ impl DspPipeline {
                 sms: self.held.sms,
                 flux: self.spectrum.flux,
                 flux_norm: self.held.flux_norm,
-                detect_thr: [kd.threshold, sd.threshold, rd.threshold],
+                detect_val: self.held.detect_val,
+                detect_thr: self.held.detect_thr,
                 triggers_kick: (0.0, 0.0, 0.0),
                 triggers_snare: (0.0, 0.0, 0.0),
                 beat_phase: self.held.beat_phase,
+                bpm: self.held.bpm,
+                bpm_confidence: self.held.bpm_confidence,
+                silenced: self.held.silenced,
                 kick_bar_pos: self.held.kick_bar_pos,
                 snare_bar_pos: self.held.snare_bar_pos,
                 dsp_rms,
             };
         }
 
+        self.superflux.set_sample_rate(sample_rate);
         let hop_dt = HOP_SIZE as f32 / sample_rate.max(1.0);
         let peak_decay = (-hop_dt / 3.0).exp();
         let env_decay = (-hop_dt / 0.12).exp();
+        let silence_lin = if cfg.detection.silence_gate_enabled {
+            10f32.powf(cfg.detection.silence_gate_db.clamp(-90.0, -10.0) / 20.0)
+        } else {
+            0.0
+        };
         let mut latch = TriggerLatch::default();
         let mut hop_buf = [0.0f32; HOP_SIZE];
 
@@ -412,11 +463,21 @@ impl DspPipeline {
         let mut last_fms = 0.0;
         let mut last_sms = 0.0;
         let mut last_flux_norm = 0.0;
+        let mut last_detect_val = [0.0; 3];
         let mut last_detect_thr = [kd.threshold, sd.threshold, rd.threshold];
+        let mut last_silenced = false;
 
         for h in 0..n_hops {
             hop_buf.copy_from_slice(&self.accum[h * HOP_SIZE..(h + 1) * HOP_SIZE]);
             let (raw_rms, in_rms) = preprocess_input_frame(&mut hop_buf, cfg);
+            // Silence Gate с удержанием 150 мс: не отрубает хвост групповой задержки LowPass 150 Гц на коротких ударах.
+            let silenced = if cfg.detection.silence_gate_enabled && in_rms < silence_lin {
+                self.silence_timer_s += hop_dt;
+                self.silence_timer_s >= 0.15
+            } else {
+                self.silence_timer_s = 0.0;
+                false
+            };
             let ctl = self.controller.step(in_rms, &cfg.control, hop_dt);
             let adaptive_gains = [ctl.low_gain, ctl.mid_gain, ctl.high_gain];
             let (brms, levels) = self.band_bank.process_frame(
@@ -444,14 +505,87 @@ impl DspPipeline {
                 sd.threshold = ctl.snare_thresh;
             }
 
-            self.flux_peak = (self.flux_peak * peak_decay)
-                .max(self.spectrum.flux)
-                .max(1e-6);
-            let flux_norm = (self.spectrum.flux / self.flux_peak).clamp(0.0, 1.0);
+            if !silenced {
+                self.flux_peak = (self.flux_peak * peak_decay)
+                    .max(self.spectrum.flux)
+                    .max(1e-6);
+            }
+            let flux_norm = if silenced {
+                0.0
+            } else {
+                (self.spectrum.flux / self.flux_peak).clamp(0.0, 1.0)
+            };
 
-            let kick = self.kick_det.process(brms[0], &kd, hop_dt);
-            let snare = self.snare_det.process(brms[2], &sd, hop_dt);
-            let rythm = self.rythm_det.process(flux_norm, &rd, hop_dt);
+            let sf = self.superflux.process_hop(&hop_buf, cfg.detection.kick_hi_hz);
+
+            let (kick, snare, rythm, det_val, det_thr) = match cfg.detection.mode {
+                DetectorMode::ClassicRms => {
+                    let k_in = if silenced { 0.0 } else { brms[0] };
+                    let s_in = if silenced { 0.0 } else { brms[2] };
+                    let r_in = if silenced { 0.0 } else { flux_norm };
+                    let k = self.kick_det.process(k_in, &kd, hop_dt);
+                    let s = self.snare_det.process(s_in, &sd, hop_dt);
+                    let r = self.rythm_det.process(r_in, &rd, hop_dt);
+                    (
+                        k,
+                        s,
+                        r,
+                        [brms[0], brms[2], flux_norm],
+                        [kd.threshold, sd.threshold, rd.threshold],
+                    )
+                }
+                DetectorMode::TransientSuperFlux => {
+                    let win = cfg.detection.median_window_s;
+                    let k = self.sf_kick.process(
+                        sf.kick_odf,
+                        MedianParams {
+                            alpha: cfg.detection.kick_alpha,
+                            floor: cfg.detection.kick_floor,
+                            window_s: win,
+                        },
+                        &kd,
+                        hop_dt,
+                        silenced,
+                    );
+                    let s = self.sf_snare.process(
+                        sf.snare_odf,
+                        MedianParams {
+                            alpha: cfg.detection.snare_alpha,
+                            floor: cfg.detection.snare_floor,
+                            window_s: win,
+                        },
+                        &sd,
+                        hop_dt,
+                        silenced,
+                    );
+                    let r = self.sf_rythm.process(
+                        sf.rythm_odf,
+                        MedianParams {
+                            alpha: cfg.detection.rythm_alpha,
+                            floor: cfg.detection.rythm_floor,
+                            window_s: win,
+                        },
+                        &rd,
+                        hop_dt,
+                        silenced,
+                    );
+                    (
+                        k,
+                        s,
+                        r,
+                        [sf.kick_odf, sf.snare_odf, sf.rythm_odf],
+                        [
+                            self.sf_kick.last_threshold,
+                            self.sf_snare.last_threshold,
+                            self.sf_rythm.last_threshold,
+                        ],
+                    )
+                }
+            };
+
+            let combined_odf = 0.65 * sf.kick_odf + 0.35 * sf.rythm_odf;
+            self.bpm_tracker
+                .step(combined_odf, kick.1 > 0.5, hop_dt, silenced);
 
             self.kick_env = (self.kick_env * env_decay).max(kick.1);
             self.snare_env = (self.snare_env * env_decay).max(snare.0.max(snare.1));
@@ -473,11 +607,19 @@ impl DspPipeline {
             last_fms = fms;
             last_sms = sms;
             last_flux_norm = flux_norm;
-            last_detect_thr = [kd.threshold, sd.threshold, rd.threshold];
+            last_detect_val = det_val;
+            last_detect_thr = det_thr;
+            last_silenced = silenced;
         }
         self.accum.drain(..n_hops * HOP_SIZE);
 
-        let beat_phase = self.kick_counts.c4.phase();
+        let beat_phase = if cfg.detection.pll_beat_phase {
+            self.bpm_tracker.phase
+        } else {
+            self.kick_counts.c4.phase()
+        };
+        let bpm = self.bpm_tracker.bpm;
+        let bpm_confidence = self.bpm_tracker.confidence;
         let kick_bar_pos = self.kick_counts.c4.count();
         let snare_bar_pos = self.snare_counts.c4.count();
         let dsp_rms = if cfg.dsp_rmspower {
@@ -502,7 +644,12 @@ impl DspPipeline {
             fms: last_fms,
             sms: last_sms,
             flux_norm: last_flux_norm,
+            detect_val: last_detect_val,
+            detect_thr: last_detect_thr,
             beat_phase,
+            bpm,
+            bpm_confidence,
+            silenced: last_silenced,
             kick_bar_pos,
             snare_bar_pos,
         };
@@ -524,10 +671,14 @@ impl DspPipeline {
             sms: last_sms,
             flux: self.spectrum.flux,
             flux_norm: last_flux_norm,
+            detect_val: last_detect_val,
             detect_thr: last_detect_thr,
             triggers_kick: (latch.k4, latch.k8, latch.k16),
             triggers_snare: (latch.s4, latch.s8, latch.s16),
             beat_phase,
+            bpm,
+            bpm_confidence,
+            silenced: last_silenced,
             kick_bar_pos,
             snare_bar_pos,
             dsp_rms,
@@ -650,6 +801,7 @@ fn run(shared: Arc<Shared>) {
             frame_id,
             t_mono: shared.timeline.mono_secs(),
             beat_phase: out.beat_phase,
+            bpm: out.bpm,
             levels: out.levels,
             kick: out.kick,
             snare: out.snare,
@@ -695,10 +847,13 @@ fn run(shared: Arc<Shared>) {
             fms: out.fms,
             sms: out.sms,
             flux: out.flux,
-            detect: [out.brms[0], out.brms[2], out.flux_norm],
+            detect: out.detect_val,
             detect_thr: out.detect_thr,
             dsp_rms: out.dsp_rms,
             beat_phase: out.beat_phase,
+            bpm: out.bpm,
+            bpm_confidence: out.bpm_confidence,
+            silenced: out.silenced,
             kick_bar_pos: out.kick_bar_pos,
             snare_bar_pos: out.snare_bar_pos,
             compute_frame_id: frame_id,

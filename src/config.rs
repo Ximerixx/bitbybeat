@@ -395,6 +395,80 @@ impl Default for OscCfg {
     }
 }
 
+/// Режим детекции ударов: классический по уровню RMS или транзиентный SuperFlux + медиана.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum DetectorMode {
+    /// Классический TD-режим по абсолютному уровню полос (`brms > threshold`).
+    #[default]
+    ClassicRms,
+    /// Транзиентный режим: FFT 2048 + Log-SuperFlux + Snare Spectral Flatness + скользящая медиана + 3-pt peak picking.
+    TransientSuperFlux,
+}
+
+/// Настройки современного детектора атак, Silence Gate и BPM/PLL-трекера.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DetectionCfg {
+    #[serde(default)]
+    pub mode: DetectorMode,
+    /// Порог тишины (Silence Gate): ниже этого уровня дБ триггеры подавляются, а `flux_peak` замирает.
+    #[serde(default = "default_true")]
+    pub silence_gate_enabled: bool,
+    #[serde(default = "default_silence_gate_db")]
+    pub silence_gate_db: f32,
+    /// Верхняя граница полосы бочки в SuperFlux, Гц (140 Гц на линейном тракте, 180..240 Гц на микрофоне ноута).
+    #[serde(default = "default_kick_hi_hz")]
+    pub kick_hi_hz: f32,
+    /// Чувствительность (множитель медианы `α` в `θ = α * median + floor`) для kick / snare / rythm.
+    #[serde(default = "default_kick_alpha")]
+    pub kick_alpha: f32,
+    #[serde(default = "default_snare_alpha")]
+    pub snare_alpha: f32,
+    #[serde(default = "default_rythm_alpha")]
+    pub rythm_alpha: f32,
+    /// Минимальные полы ODF `δ_floor` для kick / snare / rythm.
+    #[serde(default = "default_kick_floor")]
+    pub kick_floor: f32,
+    #[serde(default = "default_snare_floor")]
+    pub snare_floor: f32,
+    #[serde(default = "default_rythm_floor")]
+    pub rythm_floor: f32,
+    /// Длина каузального окна скользящей медианы, сек.
+    #[serde(default = "default_median_window_s")]
+    pub median_window_s: f32,
+    /// Использовать непрерывную фазу BPM/PLL для `/beatPhase` (иначе 4-ступенчатая от `kick`).
+    #[serde(default)]
+    pub pll_beat_phase: bool,
+}
+
+fn default_silence_gate_db() -> f32 { -52.0 }
+fn default_kick_hi_hz() -> f32 { 145.0 }
+fn default_kick_alpha() -> f32 { 2.4 }
+fn default_snare_alpha() -> f32 { 2.5 }
+fn default_rythm_alpha() -> f32 { 2.0 }
+fn default_kick_floor() -> f32 { 0.08 }
+fn default_snare_floor() -> f32 { 0.06 }
+fn default_rythm_floor() -> f32 { 0.06 }
+fn default_median_window_s() -> f32 { 0.65 }
+
+impl Default for DetectionCfg {
+    fn default() -> Self {
+        Self {
+            mode: DetectorMode::ClassicRms,
+            silence_gate_enabled: true,
+            silence_gate_db: default_silence_gate_db(),
+            kick_hi_hz: default_kick_hi_hz(),
+            kick_alpha: default_kick_alpha(),
+            snare_alpha: default_snare_alpha(),
+            rythm_alpha: default_rythm_alpha(),
+            kick_floor: default_kick_floor(),
+            snare_floor: default_snare_floor(),
+            rythm_floor: default_rythm_floor(),
+            median_window_s: default_median_window_s(),
+            pll_beat_phase: false,
+        }
+    }
+}
+
 // core config
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -411,6 +485,9 @@ pub struct Config {
     pub dsp_gain: GainCfg,
     pub bands: Vec<BandCfg>,
     pub detectors: Vec<DetectorCfg>,
+    /// Настройки транзиентного детектора (SuperFlux), Silence Gate и BPM/PLL.
+    #[serde(default)]
+    pub detection: DetectionCfg,
     pub control: ControlCfg,
     pub osc: OscCfg,
     /// Частота обсчёта DSP/детекторов, Гц (компьют-луп).
@@ -457,6 +534,7 @@ impl Default for Config {
                 DetectorCfg { name: "snare".into(), threshold: 0.338, retrigger_s: 0.0,  active: true, hysteresis_enabled: false, hysteresis: 0.02, trigger_hold_enabled: false, trigger_hold_s: 0.05 },
                 DetectorCfg { name: "rythm".into(), threshold: 0.45,  retrigger_s: 0.12, active: true, hysteresis_enabled: false, hysteresis: 0.02, trigger_hold_enabled: false, trigger_hold_s: 0.08 },
             ],
+            detection: DetectionCfg::default(),
             control: ControlCfg::default(),
             osc: OscCfg::default(),
             compute_rate_hz: default_compute_rate(),

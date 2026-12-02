@@ -14,11 +14,13 @@ mod dsp;
 mod engine;
 mod gui;
 mod diag;
+mod onset;
 mod osc;
 mod osc_map;
 mod preset;
 mod probe;
 mod shared;
+mod tempo;
 
 use config::Config;
 use diag::LogBus;

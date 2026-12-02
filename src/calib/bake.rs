@@ -146,9 +146,12 @@ fn normalize_excerpt(body: &mut [f32], sr: u32) {
 }
 
 /// Пик-пикинг по ODF с двухсторонней скользящей медианой (zero-phase lookahead в оффлайне!).
+/// `time_offset_s` компенсирует положение окна Ханна (`~0.75 * ANNOT_FFT / sr`), чтобы метка
+/// совпадала с физическим фронтом атаки сигнала с точностью ±2 мс.
 fn pick_peaks_bidirectional(
     odf: &[f32],
     hop_s: f32,
+    time_offset_s: f32,
     half_win_s: f32,
     alpha: f32,
     floor_frac: f32,
@@ -182,7 +185,7 @@ fn pick_peaks_bidirectional(
         }
         // Локальный максимум в окрестности ±2 хопа
         if v >= odf[i - 1] && v >= odf[i - 2] && v > odf[i + 1] && v >= odf[i + 2] {
-            let t = i as f32 * hop_s;
+            let t = i as f32 * hop_s + time_offset_s;
             if t - last_t >= min_ioi_s {
                 let ratio = (v / thr[i].max(1e-6)).clamp(1.0, 4.0);
                 let weight = if ratio >= 1.45 { 1.0 } else { 0.6 };
@@ -329,9 +332,12 @@ pub fn annotate_clean_music(body: &[f32], sr: u32) -> CleanAnnotations {
         .map(|(&sf, &e)| sf * (e / snap_p92).clamp(0.0, 1.5))
         .collect();
 
-    let kicks = pick_peaks_bidirectional(&kick_odf, hop_s, 0.50, 2.7, 0.30, 0.21);
-    let snares = pick_peaks_bidirectional(&snare_odf, hop_s, 0.50, 2.8, 0.30, 0.22);
-    let rythms = pick_peaks_bidirectional(&rythm_odf, hop_s, 0.45, 2.2, 0.26, 0.14);
+    // Пик производной SuperFlux в 2048-сэмпловом окне Ханна приходится на ~0.75 длины окна
+    // (+32.0 мс @ 48 кГц) — компенсируем, чтобы разметка совпадала с физическим фронтом атаки.
+    let onset_offset_s = (0.75 * ANNOT_FFT as f32) / srf;
+    let kicks = pick_peaks_bidirectional(&kick_odf, hop_s, onset_offset_s, 0.50, 2.7, 0.30, 0.21);
+    let snares = pick_peaks_bidirectional(&snare_odf, hop_s, onset_offset_s, 0.50, 2.8, 0.30, 0.22);
+    let rythms = pick_peaks_bidirectional(&rythm_odf, hop_s, onset_offset_s, 0.45, 2.2, 0.26, 0.14);
 
     // Определение секций громкости (QuietBreak vs LoudDrop) окнами по 2.0 с
     let body_dur_s = body.len() as f32 / srf;
@@ -624,4 +630,51 @@ pub fn bake_custom_track(opts: &BakeOptions) -> Result<BakeResult> {
         manifest,
         chosen_start_s,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::calib::synth::generate_quick_check;
+
+    #[test]
+    fn bake_annotator_timestamps_align_with_ground_truth() {
+        let (clean, manifest) = generate_quick_check(PreambleStyle::FullTech);
+        let sr = CALIB_SAMPLE_RATE;
+        let body_start = (PREAMBLE_DURATION_S * sr as f32) as usize;
+        let body_len = (manifest.body_duration_s * sr as f32) as usize;
+        let body = &clean[body_start..(body_start + body_len).min(clean.len())];
+        let annot = annotate_clean_music(body, sr);
+
+        let median_err_ms = |evs: &[TrackEvent], anns: &[TrackEvent]| -> f32 {
+            let mut dts: Vec<f32> = evs
+                .iter()
+                .filter_map(|ev| {
+                    anns.iter()
+                        .min_by(|a, b| (a.t - ev.t).abs().total_cmp(&(b.t - ev.t).abs()))
+                        .map(|best| (best.t - ev.t) * 1000.0)
+                        .filter(|dt| dt.abs() < 60.0)
+                })
+                .collect();
+            dts.sort_by(f32::total_cmp);
+            assert!(
+                dts.len() * 4 >= evs.len() * 3,
+                "too few matched events: {}/{}",
+                dts.len(),
+                evs.len()
+            );
+            dts[dts.len() / 2]
+        };
+
+        let kick_err = median_err_ms(&manifest.kicks, &annot.kicks);
+        let snare_err = median_err_ms(&manifest.snares, &annot.snares);
+        assert!(
+            kick_err.abs() <= 8.0,
+            "kick annotator timestamp offset too large: {kick_err:+.1} ms"
+        );
+        assert!(
+            snare_err.abs() <= 8.0,
+            "snare annotator timestamp offset too large: {snare_err:+.1} ms"
+        );
+    }
 }
