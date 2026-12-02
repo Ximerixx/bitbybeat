@@ -314,16 +314,16 @@ impl OscDoubleBuffer {
 /// Общая временная шкала: compute и OSC якорят sleep к одному origin.
 pub struct Timeline {
     pub origin: Instant,
-    compute_tick: AtomicU64,
-    osc_tick: AtomicU64,
+    compute_next: Mutex<Option<Instant>>,
+    osc_next: Mutex<Option<Instant>>,
 }
 
 impl Timeline {
     pub fn new() -> Self {
         Self {
             origin: Instant::now(),
-            compute_tick: AtomicU64::new(0),
-            osc_tick: AtomicU64::new(0),
+            compute_next: Mutex::new(None),
+            osc_next: Mutex::new(None),
         }
     }
 
@@ -332,18 +332,49 @@ impl Timeline {
     }
 
     pub fn next_compute_deadline(&self, rate_hz: f32) -> Instant {
-        let n = self.compute_tick.fetch_add(1, Ordering::Relaxed) + 1;
-        self.origin + std::time::Duration::from_secs_f64(n as f64 / rate_hz as f64)
+        Self::advance_deadline(
+            &self.compute_next,
+            "timeline_compute_next",
+            rate_hz,
+            Instant::now(),
+        )
     }
 
     pub fn next_osc_deadline(&self, rate_hz: f32) -> Instant {
-        let n = self.osc_tick.fetch_add(1, Ordering::Relaxed) + 1;
-        self.origin + std::time::Duration::from_secs_f64(n as f64 / rate_hz as f64)
+        Self::advance_deadline(&self.osc_next, "timeline_osc_next", rate_hz, Instant::now())
     }
 
     pub fn reset(&self) {
-        self.compute_tick.store(0, Ordering::Relaxed);
-        self.osc_tick.store(0, Ordering::Relaxed);
+        *lock_or_recover(&self.compute_next, "timeline_compute_next") = None;
+        *lock_or_recover(&self.osc_next, "timeline_osc_next") = None;
+    }
+
+    fn advance_deadline(
+        slot: &Mutex<Option<Instant>>,
+        name: &str,
+        rate_hz: f32,
+        now: Instant,
+    ) -> Instant {
+        let rate = if rate_hz.is_finite() {
+            (rate_hz as f64).max(1e-3)
+        } else {
+            1e-3
+        };
+        let dt = std::time::Duration::from_secs_f64(1.0 / rate);
+        let mut guard = lock_or_recover(slot, name);
+        let next = match *guard {
+            Some(prev) => {
+                let cand = prev + dt;
+                if cand + dt < now || cand > now + dt.mul_f64(2.0) {
+                    now + dt
+                } else {
+                    cand
+                }
+            }
+            None => now + dt,
+        };
+        *guard = Some(next);
+        next
     }
 }
 
@@ -523,10 +554,101 @@ mod tests {
     #[test]
     fn timeline_deadlines_advance_monotonically() {
         let t = Timeline::new();
-        let a = t.next_compute_deadline(100.0);
-        let b = t.next_compute_deadline(100.0);
+        let a = t.next_compute_deadline(20.0);
+        let b = t.next_compute_deadline(20.0);
         assert!(b > a);
         t.reset();
-        assert!(t.next_compute_deadline(100.0) <= b);
+        assert!(t.next_compute_deadline(20.0) <= b);
+    }
+
+    #[test]
+    fn timeline_rate_drop_stays_within_two_periods() {
+        let t = Timeline::new();
+        let t0 = Instant::now();
+        let mut now = t0;
+        let fast_dt = std::time::Duration::from_secs_f64(1.0 / 120.0);
+        for _ in 0..1_000 {
+            let d = Timeline::advance_deadline(&t.compute_next, "c", 120.0, now);
+            assert!(d >= now);
+            now += fast_dt;
+        }
+        // Резко роняем частоту со 120 до 30 Гц — дедлайн не должен улететь на минуты.
+        let slow_dt = std::time::Duration::from_secs_f64(1.0 / 30.0);
+        let d = Timeline::advance_deadline(&t.compute_next, "c", 30.0, now);
+        assert!(d <= now + slow_dt.mul_f64(2.0));
+
+        // И при возврате с очень низкой частоты на высокую — переякоривается в now + dt.
+        let _ = Timeline::advance_deadline(&t.osc_next, "o", 0.5, now);
+        let osc_fast_dt = std::time::Duration::from_secs_f64(1.0 / 120.0);
+        let d2 = Timeline::advance_deadline(&t.osc_next, "o", 120.0, now);
+        assert!(d2 <= now + osc_fast_dt.mul_f64(2.0));
+        assert_eq!(d2, now + osc_fast_dt);
+    }
+
+    #[test]
+    fn timeline_rate_increase_and_catchup_do_not_stay_in_past() {
+        let t = Timeline::new();
+        let t0 = Instant::now();
+        let mut now = t0;
+        let slow_dt = std::time::Duration::from_secs_f64(1.0 / 60.0);
+        for _ in 0..200 {
+            let _ = Timeline::advance_deadline(&t.osc_next, "o", 60.0, now);
+            now += slow_dt;
+        }
+        // Повышаем частоту вдвое (60 -> 120 Гц): дедлайн не уходит в прошлое.
+        let fast_dt = std::time::Duration::from_secs_f64(1.0 / 120.0);
+        let d = Timeline::advance_deadline(&t.osc_next, "o", 120.0, now);
+        assert!(d >= now);
+        assert!(d <= now + fast_dt.mul_f64(2.0));
+
+        // Имитация паузы (например sync_timeline выключали на 5 секунд): переякоривается.
+        let after_pause = now + std::time::Duration::from_secs(5);
+        let d_after = Timeline::advance_deadline(&t.osc_next, "o", 120.0, after_pause);
+        assert_eq!(d_after, after_pause + fast_dt);
+    }
+
+    #[test]
+    fn timeline_reset_after_pause_anchors_near_now_and_keeps_origin() {
+        let t = Timeline::new();
+        let origin_before = t.origin;
+        let _ = t.next_compute_deadline(120.0);
+        let _ = t.next_osc_deadline(60.0);
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        t.reset();
+
+        let now = Instant::now();
+        let c = t.next_compute_deadline(100.0);
+        let o = t.next_osc_deadline(50.0);
+        let c_dt = std::time::Duration::from_secs_f64(1.0 / 100.0);
+        let o_dt = std::time::Duration::from_secs_f64(1.0 / 50.0);
+        assert!(c >= now && c <= now + c_dt.mul_f64(2.0));
+        assert!(o >= now && o <= now + o_dt.mul_f64(2.0));
+        assert_eq!(t.origin, origin_before);
+        assert!(t.mono_secs() >= 0.02);
+    }
+
+    #[test]
+    fn timeline_survives_poisoned_mutex() {
+        let t = Arc::new(Timeline::new());
+        let t1 = Arc::clone(&t);
+        let _ = std::thread::spawn(move || {
+            let _g = t1.compute_next.lock().unwrap();
+            panic!("poison compute_next");
+        })
+        .join();
+        let t2 = Arc::clone(&t);
+        let _ = std::thread::spawn(move || {
+            let _g = t2.osc_next.lock().unwrap();
+            panic!("poison osc_next");
+        })
+        .join();
+
+        let now = Instant::now();
+        let c = t.next_compute_deadline(100.0);
+        let o = t.next_osc_deadline(60.0);
+        assert!(c >= now);
+        assert!(o >= now);
+        t.reset();
+        assert!(t.next_compute_deadline(100.0) >= now);
     }
 }
