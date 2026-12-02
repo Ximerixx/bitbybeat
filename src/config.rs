@@ -21,8 +21,6 @@ pub struct Toggle<T> {
     pub cfg: T,
 }
 impl<T> Toggle<T> {
-    #[allow(dead_code)]
-    pub fn on(cfg: T) -> Self { Self { enabled: true, cfg } }
     pub fn off(cfg: T) -> Self { Self { enabled: false, cfg } }
 }
 
