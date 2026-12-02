@@ -16,23 +16,12 @@ pub const PULSE_RATE: u32 = 48000;
 
 /// Свести кадр в моно по выбранным каналам (пусто = среднее всех).
 #[inline]
+#[cfg(test)]
 fn mono_pick(frame: &[f32], picks: &[usize]) -> f32 {
-    if picks.is_empty() {
-        frame.iter().copied().sum::<f32>() / frame.len().max(1) as f32
-    } else {
-        let mut sum = 0.0;
-        let mut n = 0;
-        for &i in picks {
-            if let Some(&s) = frame.get(i) {
-                sum += s;
-                n += 1;
-            }
-        }
-        if n == 0 { 0.0 } else { sum / n as f32 }
-    }
+    mono_pick_map(frame, picks, |s| s)
 }
 
-/// То же, но с конверсией сэмпла в f32 (для i16/u16).
+/// Свести кадр в моно с конверсией сэмпла в f32.
 #[inline]
 fn mono_pick_map<T: Copy>(frame: &[T], picks: &[usize], to_f32: impl Fn(T) -> f32) -> f32 {
     if picks.is_empty() {
@@ -48,6 +37,66 @@ fn mono_pick_map<T: Copy>(frame: &[T], picks: &[usize], to_f32: impl Fn(T) -> f3
         }
         if n == 0 { 0.0 } else { sum / n as f32 }
     }
+}
+
+#[inline]
+fn i8_to_f32(s: i8) -> f32 {
+    (s as f32 / -(i8::MIN as f32)).clamp(-1.0, 1.0)
+}
+
+#[inline]
+fn u8_to_f32(s: u8) -> f32 {
+    ((s as f32 / u8::MAX as f32) * 2.0 - 1.0).clamp(-1.0, 1.0)
+}
+
+#[inline]
+fn i16_to_f32(s: i16) -> f32 {
+    (s as f32 / -(i16::MIN as f32)).clamp(-1.0, 1.0)
+}
+
+#[inline]
+fn u16_to_f32(s: u16) -> f32 {
+    ((s as f32 / u16::MAX as f32) * 2.0 - 1.0).clamp(-1.0, 1.0)
+}
+
+#[inline]
+fn i32_to_f32(s: i32) -> f32 {
+    (s as f64 / -(i32::MIN as f64)).clamp(-1.0, 1.0) as f32
+}
+
+#[inline]
+fn f64_to_f32(s: f64) -> f32 {
+    s as f32
+}
+
+fn format_parec_exit_msg(stderr: &str, read_err: Option<&str>) -> String {
+    let stderr = stderr.trim();
+    match (stderr.is_empty(), read_err) {
+        (false, _) => format!("parec неожиданно завершился: {stderr}"),
+        (true, Some(e)) => format!("parec неожиданно завершился (ошибка чтения stdout: {e})"),
+        (true, None) => "parec неожиданно завершился (EOF)".to_string(),
+    }
+}
+
+fn build_mapped_input_stream<T: cpal::SizedSample + Send + 'static>(
+    device: &cpal::Device,
+    config: cpal::StreamConfig,
+    ch: usize,
+    picks: Vec<usize>,
+    mut producer: HeapProd<f32>,
+    to_f32: fn(T) -> f32,
+    err_fn: impl FnMut(cpal::Error) + Send + 'static,
+) -> Result<cpal::Stream> {
+    Ok(device.build_input_stream(
+        config,
+        move |data: &[T], _| {
+            for frame in data.chunks(ch) {
+                let _ = producer.try_push(mono_pick_map(frame, &picks, to_f32));
+            }
+        },
+        err_fn,
+        None,
+    )?)
 }
 
 /// Имя устройства cpal (0.18: через `description()`).
@@ -307,12 +356,12 @@ impl AudioInput {
                 "--format=float32le",
                 "--channels=1",
                 &format!("--rate={PULSE_RATE}"),
-                "--latency-msec=20",
+                "--latency-msec=10",
                 "-n",
                 "bitbybeat",
             ])
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| anyhow!("не удалось запустить parec: {e}"))?;
 
@@ -320,12 +369,14 @@ impl AudioInput {
             .stdout
             .take()
             .ok_or_else(|| anyhow!("нет stdout у parec"))?;
+        let stderr = child.stderr.take();
 
         let stop = Arc::new(AtomicBool::new(false));
         let stop2 = stop.clone();
         let handle = std::thread::spawn(move || {
             let mut buf = [0u8; 8192];
             let mut carry: Vec<u8> = Vec::with_capacity(4);
+            let mut read_err: Option<String> = None;
             while !stop2.load(Ordering::Relaxed) {
                 match stdout.read(&mut buf) {
                     Ok(0) => break,
@@ -342,8 +393,18 @@ impl AudioInput {
                         }
                         carry.drain(..full);
                     }
-                    Err(_) => break,
+                    Err(e) => {
+                        read_err = Some(e.to_string());
+                        break;
+                    }
                 }
+            }
+            if !stop2.load(Ordering::Relaxed) {
+                let mut err_text = String::new();
+                if let Some(mut err_pipe) = stderr {
+                    let _ = err_pipe.read_to_string(&mut err_text);
+                }
+                crate::diag::error("audio", format_parec_exit_msg(&err_text, read_err.as_deref()));
             }
         });
 
@@ -357,7 +418,7 @@ impl AudioInput {
 
     /// Захват cpal-устройства (микрофон/линейный вход, либо системный вывод в режиме loopback).
     /// `channels_pick` — индексы каналов для анализа; пусто = даунмикс всех в моно.
-    fn open_cpal(device_name: Option<&str>, channels_pick: &[usize], mut producer: HeapProd<f32>) -> Result<Self> {
+    fn open_cpal(device_name: Option<&str>, channels_pick: &[usize], producer: HeapProd<f32>) -> Result<Self> {
         let host = cpal::default_host();
         let (device, supported) = resolve_cpal_device(&host, device_name)?;
         let name = device_name
@@ -396,45 +457,25 @@ impl AudioInput {
 
         let stream = match sample_format {
             cpal::SampleFormat::F32 => {
-                let picks = picks.clone();
-                device.build_input_stream(
-                    config,
-                    move |data: &[f32], _| {
-                        for frame in data.chunks(ch) {
-                            let _ = producer.try_push(mono_pick(frame, &picks));
-                        }
-                    },
-                    err_fn,
-                    None,
-                )?
+                build_mapped_input_stream(&device, config, ch, picks, producer, |s: f32| s, err_fn)?
+            }
+            cpal::SampleFormat::F64 => {
+                build_mapped_input_stream(&device, config, ch, picks, producer, f64_to_f32, err_fn)?
+            }
+            cpal::SampleFormat::I32 => {
+                build_mapped_input_stream(&device, config, ch, picks, producer, i32_to_f32, err_fn)?
             }
             cpal::SampleFormat::I16 => {
-                let picks = picks.clone();
-                device.build_input_stream(
-                    config,
-                    move |data: &[i16], _| {
-                        for frame in data.chunks(ch) {
-                            let m = mono_pick_map(frame, &picks, |s| s as f32 / i16::MAX as f32);
-                            let _ = producer.try_push(m);
-                        }
-                    },
-                    err_fn,
-                    None,
-                )?
+                build_mapped_input_stream(&device, config, ch, picks, producer, i16_to_f32, err_fn)?
             }
             cpal::SampleFormat::U16 => {
-                let picks = picks.clone();
-                device.build_input_stream(
-                    config,
-                    move |data: &[u16], _| {
-                        for frame in data.chunks(ch) {
-                            let m = mono_pick_map(frame, &picks, |s| (s as f32 / u16::MAX as f32) * 2.0 - 1.0);
-                            let _ = producer.try_push(m);
-                        }
-                    },
-                    err_fn,
-                    None,
-                )?
+                build_mapped_input_stream(&device, config, ch, picks, producer, u16_to_f32, err_fn)?
+            }
+            cpal::SampleFormat::I8 => {
+                build_mapped_input_stream(&device, config, ch, picks, producer, i8_to_f32, err_fn)?
+            }
+            cpal::SampleFormat::U8 => {
+                build_mapped_input_stream(&device, config, ch, picks, producer, u8_to_f32, err_fn)?
             }
             other => return Err(anyhow!("неподдерживаемый формат сэмплов: {other:?}")),
         };
@@ -514,8 +555,64 @@ Source #1
 
     #[test]
     fn mono_pick_map_converts_and_averages() {
-        let got = mono_pick_map(&[i16::MAX, 0], &[], |s| s as f32 / i16::MAX as f32);
-        assert!((got - 0.5).abs() < 1e-6);
+        let got = mono_pick_map(&[i16::MIN, 0], &[], i16_to_f32);
+        assert!((got - (-0.5)).abs() < 1e-6);
+
+        let picked = mono_pick_map(&[i16::MIN, 0, i16::MAX], &[0, 2, 99], i16_to_f32);
+        assert!((picked - (-1.0 + 32767.0 / 32768.0) * 0.5).abs() < 1e-6);
+
+        assert_eq!(mono_pick_map::<i16>(&[], &[], i16_to_f32), 0.0);
+        assert_eq!(mono_pick_map(&[i16::MAX], &[99], i16_to_f32), 0.0);
+    }
+
+    #[test]
+    fn sample_format_conversions_respect_min_zero_max() {
+        // i8
+        assert_eq!(i8_to_f32(i8::MIN), -1.0);
+        assert_eq!(i8_to_f32(0), 0.0);
+        assert!((i8_to_f32(i8::MAX) - 127.0 / 128.0).abs() < 1e-6);
+
+        // u8
+        assert_eq!(u8_to_f32(u8::MIN), -1.0);
+        assert_eq!(u8_to_f32(u8::MAX), 1.0);
+        assert!(u8_to_f32(128).abs() < 0.01);
+
+        // i16 (MIN не вылезает за -1.0!)
+        assert_eq!(i16_to_f32(i16::MIN), -1.0);
+        assert_eq!(i16_to_f32(0), 0.0);
+        assert!((i16_to_f32(i16::MAX) - 32767.0 / 32768.0).abs() < 1e-6);
+
+        // u16
+        assert_eq!(u16_to_f32(u16::MIN), -1.0);
+        assert_eq!(u16_to_f32(u16::MAX), 1.0);
+        assert!(u16_to_f32(32768).abs() < 1e-4);
+
+        // i32
+        assert_eq!(i32_to_f32(i32::MIN), -1.0);
+        assert_eq!(i32_to_f32(0), 0.0);
+        assert!((i32_to_f32(i32::MAX) - 1.0).abs() < 1e-6);
+        assert!(i32_to_f32(i32::MAX) <= 1.0);
+
+        // f64
+        assert_eq!(f64_to_f32(-1.0), -1.0);
+        assert_eq!(f64_to_f32(0.0), 0.0);
+        assert_eq!(f64_to_f32(1.0), 1.0);
+    }
+
+    #[test]
+    fn parec_exit_message_includes_stderr_or_fallback() {
+        assert_eq!(
+            format_parec_exit_msg("  Connection failure  \n", None),
+            "parec неожиданно завершился: Connection failure"
+        );
+        assert_eq!(
+            format_parec_exit_msg("", Some("broken pipe")),
+            "parec неожиданно завершился (ошибка чтения stdout: broken pipe)"
+        );
+        assert_eq!(
+            format_parec_exit_msg("   ", None),
+            "parec неожиданно завершился (EOF)"
+        );
     }
 
     #[test]
