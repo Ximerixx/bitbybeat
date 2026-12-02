@@ -1,7 +1,9 @@
 //! Живой аудио-рантайм калибровки:
-//! - `AudioPlayer`: воспроизведение калибровочного трека через `cpal` с выбором пары выходных каналов (напр. 17/18 на XR18).
-//! - `MultiChannelCapture`: многоканальный захват `cpal` без даунмикса (`Auto-Channel Finder` для 18-канального XR18 + проверка фазы L/R).
-//! - `CalibRunner`: фоновый поток-оркестратор (ожидание чирпа -> запись -> оптимизация -> отчёт).
+//! - `CalibPlayer`: воспроизведение через `cpal` (с выбором пары каналов, напр. 17/18 на XR18) или PulseAudio (`pacat`).
+//! - `PulseCalibCapture` / `MultiChannelCapture`: прямой захват выбранного Pulse-источника (`parec`),
+//!   многоканального `cpal`-устройства (`Auto-Channel Finder` для 18-канального XR18 + проверка фазы L/R)
+//!   или текущего потока движка (`shared.calib_tap`).
+//! - `LiveCalibHandle`: фоновый поток-оркестратор (ожидание чирпа -> запись -> оптимизация -> отчёт).
 
 use super::chirp::{detect_preamble, generate_up_chirp, matched_filter_envelope, PreambleStyle};
 use super::manifest::{CalibManifest, CalibTrackEntry, CALIB_SAMPLE_RATE};
@@ -12,15 +14,40 @@ use crate::config::Config;
 use crate::shared::Shared;
 use anyhow::{anyhow, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use std::io::{Read, Write};
 use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug)]
 pub struct OutputDeviceInfo {
     pub name: String,
     pub channels: u16,
+}
+
+/// Чем слушать калибровочный трек на входе.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CalibInputChoice {
+    /// Слушать текущий активный вход основной программы (`engine`).
+    CurrentEngine,
+    /// Прямой захват конкретного источника PulseAudio/PipeWire через `parec` (напр. микрофон ноутбука).
+    PulseSource(String),
+    /// Прямой захват конкретного `cpal`-устройства (вкл. 18-канальный XR18 с автопоиском каналов).
+    CpalDevice(String),
+}
+
+/// Куда воспроизводить калибровочный трек при запуске из `bitbybeat`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CalibOutputChoice {
+    /// Устройство вывода `cpal` по умолчанию.
+    CpalDefault,
+    /// Выход PulseAudio/PipeWire (sink) через `pacat` (человекочитаемые имена на Linux).
+    PulseSink(String),
+    /// Конкретное устройство вывода `cpal` (поддерживает выбор пары каналов, напр. `17–18` на XR18).
+    CpalDevice(String),
 }
 
 fn dev_name(d: &cpal::Device) -> String {
@@ -52,8 +79,6 @@ pub struct AudioPlayer {
 }
 
 impl AudioPlayer {
-    /// Запустить воспроизведение `mono_48k` на устройстве `device_name` (None = default)
-    /// в пару выходных каналов `out_pair` (0-based, например `[0, 1]` или `[16, 17]` для XR18 Aux).
     pub fn start(
         device_name: Option<&str>,
         out_pair: [usize; 2],
@@ -78,7 +103,6 @@ impl AudioPlayer {
         let fmt = supported.sample_format();
         let config: cpal::StreamConfig = supported.into();
 
-        // Подгоняем частоту под выходное устройство
         let samples = Arc::new(resample_linear(mono_48k, CALIB_SAMPLE_RATE, dev_sr));
         let pos = Arc::new(AtomicUsize::new(0));
         let stop = Arc::new(AtomicBool::new(false));
@@ -156,6 +180,208 @@ impl Drop for AudioPlayer {
     }
 }
 
+/// Воспроизведение калибровочного буфера в конкретный PulseAudio/PipeWire sink через `pacat`.
+struct PulsePlayer {
+    child: Mutex<Child>,
+    stop: Arc<AtomicBool>,
+    feeder: Option<JoinHandle<()>>,
+}
+
+impl PulsePlayer {
+    fn start(sink: &str, mono_48k: &[f32]) -> Result<Self> {
+        let mut child = Command::new("pacat")
+            .args([
+                "--playback",
+                "-d",
+                sink,
+                "--format=float32le",
+                "--channels=2",
+                &format!("--rate={CALIB_SAMPLE_RATE}"),
+                "--latency-msec=20",
+                "-n",
+                "bitbybeat-calib",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| anyhow!("не удалось запустить pacat для вывода PulseAudio: {e}"))?;
+
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| anyhow!("нет stdin у pacat"))?;
+
+        let samples = mono_48k.to_vec();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop2 = Arc::clone(&stop);
+
+        let feeder = std::thread::spawn(move || {
+            // Скармливаем стерео f32le кусками по 1024 фрейма (8 КБ), чтобы быстро реагировать на stop.
+            let mut chunk_bytes = Vec::with_capacity(1024 * 8);
+            for chunk in samples.chunks(1024) {
+                if stop2.load(Ordering::Relaxed) {
+                    break;
+                }
+                chunk_bytes.clear();
+                for &s in chunk {
+                    let b = s.to_le_bytes();
+                    chunk_bytes.extend_from_slice(&b);
+                    chunk_bytes.extend_from_slice(&b);
+                }
+                if stdin.write_all(&chunk_bytes).is_err() {
+                    break;
+                }
+            }
+            let _ = stdin.flush();
+        });
+
+        Ok(Self {
+            child: Mutex::new(child),
+            stop,
+            feeder: Some(feeder),
+        })
+    }
+
+    fn stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Ok(mut ch) = self.child.lock() {
+            let _ = ch.kill();
+        }
+    }
+}
+
+impl Drop for PulsePlayer {
+    fn drop(&mut self) {
+        self.stop();
+        if let Ok(mut ch) = self.child.lock() {
+            let _ = ch.wait();
+        }
+        if let Some(h) = self.feeder.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+enum CalibPlayer {
+    Cpal(AudioPlayer),
+    Pulse(PulsePlayer),
+}
+
+impl CalibPlayer {
+    fn start(choice: &CalibOutputChoice, out_pair: [usize; 2], mono_48k: &[f32]) -> Result<Self> {
+        match choice {
+            CalibOutputChoice::CpalDefault => {
+                Ok(Self::Cpal(AudioPlayer::start(None, out_pair, mono_48k)?))
+            }
+            CalibOutputChoice::CpalDevice(name) => Ok(Self::Cpal(AudioPlayer::start(
+                Some(name.as_str()),
+                out_pair,
+                mono_48k,
+            )?)),
+            CalibOutputChoice::PulseSink(sink) => {
+                Ok(Self::Pulse(PulsePlayer::start(sink, mono_48k)?))
+            }
+        }
+    }
+
+    fn stop(&self) {
+        match self {
+            Self::Cpal(p) => p.stop(),
+            Self::Pulse(p) => p.stop(),
+        }
+    }
+}
+
+/// Прямой захват PulseAudio/PipeWire источника через `parec` исключительно для калибровки
+/// (не трогает активный аудиовход основного движка!).
+struct PulseCalibCapture {
+    child: Child,
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+    buf: Arc<Mutex<Vec<f32>>>,
+}
+
+impl PulseCalibCapture {
+    fn open(source: &str) -> Result<Self> {
+        let mut child = Command::new("parec")
+            .args([
+                "-d",
+                source,
+                "--format=float32le",
+                "--channels=1",
+                &format!("--rate={CALIB_SAMPLE_RATE}"),
+                "--latency-msec=10",
+                "-n",
+                "bitbybeat-calib-in",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| anyhow!("не удалось запустить parec для входа '{source}': {e}"))?;
+
+        let mut stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow!("нет stdout у parec"))?;
+
+        let buf = Arc::new(Mutex::new(Vec::with_capacity(CALIB_SAMPLE_RATE as usize * 20)));
+        let buf2 = Arc::clone(&buf);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop2 = Arc::clone(&stop);
+
+        let handle = std::thread::spawn(move || {
+            let mut raw = [0u8; 8192];
+            let mut carry: Vec<u8> = Vec::with_capacity(4);
+            const MAX_CAP: usize = CALIB_SAMPLE_RATE as usize * 120;
+            while !stop2.load(Ordering::Relaxed) {
+                match stdout.read(&mut raw) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        carry.extend_from_slice(&raw[..n]);
+                        let full = carry.len() / 4 * 4;
+                        if let Ok(mut g) = buf2.lock() {
+                            let mut i = 0;
+                            while i < full && g.len() < MAX_CAP {
+                                g.push(f32::from_le_bytes([
+                                    carry[i],
+                                    carry[i + 1],
+                                    carry[i + 2],
+                                    carry[i + 3],
+                                ]));
+                                i += 4;
+                            }
+                        }
+                        carry.drain(..full);
+                    }
+                }
+            }
+        });
+
+        Ok(Self {
+            child,
+            stop,
+            handle: Some(handle),
+            buf,
+        })
+    }
+
+    fn snapshot(&self) -> Vec<f32> {
+        self.buf.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+}
+
+impl Drop for PulseCalibCapture {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
 /// Результат многоканального сканирования (`Auto-Channel Finder` для XR18 и USB-микшеров).
 #[derive(Clone, Debug)]
 pub struct MultiChannelScan {
@@ -189,7 +415,6 @@ pub fn pick_best_channels(channels: &[Vec<f32>], sr: u32) -> MultiChannelScan {
         };
     }
 
-    // Оцениваем каждый канал по пику корреляции с Up-Chirp на первых ~10 секундах (или всей записи)
     let tpl = generate_up_chirp(sr, 1.0);
     let scan_len = (sr as usize * 12).min(channels[0].len());
     let mut scores: Vec<(usize, f32, f32)> = Vec::with_capacity(n_ch);
@@ -207,7 +432,6 @@ pub fn pick_best_channels(channels: &[Vec<f32>], sr: u32) -> MultiChannelScan {
     let mut phase_corr = None;
     let mut warning = None;
 
-    // Если второй по силе канал имеет >= 55% корреляции от лучшего — это стереопара (напр. 17/18 на XR18)!
     if scores.len() >= 2 && best.1 > 1e-4 && scores[1].1 >= best.1 * 0.55 {
         let second = scores[1].0;
         let a = &channels[best.0];
@@ -261,12 +485,13 @@ pub fn pick_best_channels(channels: &[Vec<f32>], sr: u32) -> MultiChannelScan {
     }
 }
 
-/// Прямой многоканальный захват `cpal` (используется в режиме `Auto-Channel Finder` на XR18/USB).
+/// Прямой многоканальный захват `cpal` (для XR18 `Auto-Channel Finder` или прямого cpal-входа).
 struct MultiChannelCapture {
     _stream: cpal::Stream,
     bufs: Arc<Mutex<Vec<Vec<f32>>>>,
     pub sample_rate: u32,
     pub channels: usize,
+    pub device_name: String,
 }
 
 impl MultiChannelCapture {
@@ -281,6 +506,7 @@ impl MultiChannelCapture {
                 .find(|d| dev_name(d) == name)
                 .ok_or_else(|| anyhow!("входное устройство cpal не найдено: {name}"))?,
         };
+        let actual_name = dev_name(&device);
         let supported = device.default_input_config()?;
         let sr = supported.sample_rate();
         let ch = (supported.channels() as usize).clamp(1, 32);
@@ -333,6 +559,7 @@ impl MultiChannelCapture {
             bufs,
             sample_rate: sr,
             channels: ch,
+            device_name: actual_name,
         })
     }
 
@@ -366,14 +593,15 @@ pub enum LiveCalibStatus {
 #[derive(Clone, Debug)]
 pub struct LiveCalibRequest {
     pub mode: CalibMode,
+    pub input_choice: CalibInputChoice,
     pub play_internally: bool,
-    pub output_device: Option<String>,
+    pub output_choice: CalibOutputChoice,
     pub output_pair: [usize; 2],
     pub preamble_style: PreambleStyle,
-    /// Выбранный трек (для внутреннего воспроизведения или принудительного сопоставления).
     pub selected_track: Option<CalibTrackEntry>,
-    /// Пытаться ли открыть многоканальный `Auto-Channel Finder` напрямую на cpal-входе (XR18).
     pub auto_channel_scan: bool,
+    /// Если true — записать выбранный вход калибровки также в `calibrated_config.input`.
+    pub apply_input_to_config: bool,
     pub tracks_dir: PathBuf,
     pub base_config: Config,
 }
@@ -435,57 +663,74 @@ fn set_status(slot: &Mutex<LiveCalibStatus>, val: LiveCalibStatus) {
     }
 }
 
+enum CaptureSource {
+    EngineTap,
+    Pulse(PulseCalibCapture),
+    CpalMulti(MultiChannelCapture),
+}
+
 fn run_live_calibration(
     shared: Arc<Shared>,
     req: LiveCalibRequest,
     status: Arc<Mutex<LiveCalibStatus>>,
     cancel: Arc<AtomicBool>,
 ) -> Result<()> {
-    // 1. Определяем, используем ли многоканальный сканер cpal (для 18-канального XR18)
-    //    или слушаем уже открытый поток `engine` через `shared.calib_tap`.
-    let mut multi_cap: Option<MultiChannelCapture> = None;
-    let use_multi = req.auto_channel_scan
-        && req.mode == CalibMode::MixerLine
-        && req.base_config.input.pulse_source.is_none();
-
-    if use_multi {
-        match MultiChannelCapture::open(req.base_config.input.device.as_deref()) {
-            Ok(cap) if cap.channels > 1 => {
-                crate::diag::info(
-                    "calib",
-                    format!(
-                        "Auto-Channel Finder открыл {} каналов cpal @ {} Гц",
-                        cap.channels, cap.sample_rate
-                    ),
-                );
-                multi_cap = Some(cap);
-            }
-            Ok(_) => {}
-            Err(e) => {
-                crate::diag::warn(
-                    "calib",
-                    format!("многоканальный сканер не открылся ({e}), слушаю основной вход"),
-                );
+    // 1. Открываем выбранный вход калибровки
+    let (mut capture, input_used_label): (CaptureSource, String) = match &req.input_choice {
+        CalibInputChoice::PulseSource(src) => {
+            let cap = PulseCalibCapture::open(src)?;
+            (CaptureSource::Pulse(cap), format!("pulse:{src}"))
+        }
+        CalibInputChoice::CpalDevice(dev) => {
+            let cap = MultiChannelCapture::open(Some(dev.as_str()))?;
+            let label = format!("cpal:{} [{}ch]", cap.device_name, cap.channels);
+            (CaptureSource::CpalMulti(cap), label)
+        }
+        CalibInputChoice::CurrentEngine => {
+            let mut m = crate::shared::Metrics::default();
+            shared.metrics.copy_latest(&mut m);
+            let use_multi = req.auto_channel_scan
+                && req.mode == CalibMode::MixerLine
+                && req.base_config.input.pulse_source.is_none()
+                && !m.device_name.starts_with("pulse:");
+            if use_multi {
+                match MultiChannelCapture::open(req.base_config.input.device.as_deref()) {
+                    Ok(cap) if cap.channels > 1 => {
+                        let label = format!("cpal:{} [{}ch]", cap.device_name, cap.channels);
+                        (CaptureSource::CpalMulti(cap), label)
+                    }
+                    Ok(_) => {
+                        shared.calib_tap.start();
+                        (CaptureSource::EngineTap, m.device_name)
+                    }
+                    Err(e) => {
+                        crate::diag::warn(
+                            "calib",
+                            format!("многоканальный сканер не открылся ({e}), слушаю основной вход"),
+                        );
+                        shared.calib_tap.start();
+                        (CaptureSource::EngineTap, m.device_name)
+                    }
+                }
+            } else {
+                shared.calib_tap.start();
+                (CaptureSource::EngineTap, m.device_name)
             }
         }
-    }
-
-    if multi_cap.is_none() {
-        shared.calib_tap.start();
-    }
+    };
 
     // Небольшая пауза 150 мс, чтобы вход стабилизировался до старта плеера
     std::thread::sleep(Duration::from_millis(150));
 
-    // 2. Если режим «Играть отсюда» — поднимаем AudioPlayer
-    let mut _player: Option<AudioPlayer> = None;
+    // 2. Если режим «Играть отсюда» — поднимаем плеер (PulseAudio pacat или cpal)
+    let mut _player: Option<CalibPlayer> = None;
     let play_start_instant: Option<Instant> = if req.play_internally {
         let entry = req
             .selected_track
             .as_ref()
             .ok_or_else(|| anyhow!("не выбран трек для воспроизведения"))?;
         let audio = load_or_generate_track_audio(entry, req.preamble_style)?;
-        let p = AudioPlayer::start(req.output_device.as_deref(), req.output_pair, &audio)?;
+        let p = CalibPlayer::start(&req.output_choice, req.output_pair, &audio)?;
         _player = Some(p);
         Some(Instant::now())
     } else {
@@ -506,30 +751,46 @@ fn run_live_calibration(
         if elapsed > max_wait_s {
             shared.calib_tap.stop();
             return Err(anyhow!(
-                "время ожидания стартового чирпа истекло ({max_wait_s:.0} с). Проверь вход и уровень звука."
+                "время ожидания стартового чирпа истекло ({max_wait_s:.0} с). Проверь выбранный вход ({input_used_label}) и громкость."
             ));
         }
 
-        let (mono_48k, peak) = if let Some(ref mc) = multi_cap {
-            let snap = mc.snapshot();
-            let scan = pick_best_channels(&snap, mc.sample_rate);
-            let pk = scan
-                .mono_48k
-                .iter()
-                .rev()
-                .take(2400)
-                .map(|v| v.abs())
-                .fold(0.0f32, f32::max);
-            (scan.mono_48k, pk)
-        } else {
-            let (raw, sr) = shared.calib_tap.snapshot();
-            let pk = raw
-                .iter()
-                .rev()
-                .take(2400)
-                .map(|v| v.abs())
-                .fold(0.0f32, f32::max);
-            (resample_linear(&raw, sr.round().max(8000.0) as u32, CALIB_SAMPLE_RATE), pk)
+        let (mono_48k, peak) = match &capture {
+            CaptureSource::CpalMulti(mc) => {
+                let snap = mc.snapshot();
+                let scan = pick_best_channels(&snap, mc.sample_rate);
+                let pk = scan
+                    .mono_48k
+                    .iter()
+                    .rev()
+                    .take(2400)
+                    .map(|v| v.abs())
+                    .fold(0.0f32, f32::max);
+                (scan.mono_48k, pk)
+            }
+            CaptureSource::Pulse(pc) => {
+                let raw = pc.snapshot();
+                let pk = raw
+                    .iter()
+                    .rev()
+                    .take(2400)
+                    .map(|v| v.abs())
+                    .fold(0.0f32, f32::max);
+                (raw, pk)
+            }
+            CaptureSource::EngineTap => {
+                let (raw, sr) = shared.calib_tap.snapshot();
+                let pk = raw
+                    .iter()
+                    .rev()
+                    .take(2400)
+                    .map(|v| v.abs())
+                    .fold(0.0f32, f32::max);
+                (
+                    resample_linear(&raw, sr.round().max(8000.0) as u32, CALIB_SAMPLE_RATE),
+                    pk,
+                )
+            }
         };
 
         set_status(
@@ -541,7 +802,6 @@ fn run_live_calibration(
             },
         );
 
-        // Нужна хотя бы 1 секунда буфера для чирпа + MFSK ID
         if mono_48k.len() < CALIB_SAMPLE_RATE as usize {
             continue;
         }
@@ -563,7 +823,6 @@ fn run_live_calibration(
             if let Some(m) = found_m {
                 locked_start_48k = lock.start_sample;
                 if let Some(t_play) = play_start_instant {
-                    // Грубая оценка системной задержки: (время буфера - позиция чирпа)
                     let buf_dur = mono_48k.len() as f32 / CALIB_SAMPLE_RATE as f32;
                     let chirp_t = lock.start_sample as f32 / CALIB_SAMPLE_RATE as f32;
                     let since_play = t_play.elapsed().as_secs_f32();
@@ -589,25 +848,46 @@ fn run_live_calibration(
     // 4. Фаза записи тела трека и хвостового чирпа
     while !cancel.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(120));
-        let (cur_len, peak) = if let Some(ref mc) = multi_cap {
-            let snap = mc.snapshot();
-            let n = snap.first().map(|v| v.len()).unwrap_or(0);
-            let cur_48k = (n as f64 * CALIB_SAMPLE_RATE as f64 / mc.sample_rate as f64) as usize;
-            let pk = snap
-                .iter()
-                .map(|ch| ch.iter().rev().take(1024).map(|v| v.abs()).fold(0.0f32, f32::max))
-                .fold(0.0f32, f32::max);
-            (cur_48k, pk)
-        } else {
-            let (raw, sr) = shared.calib_tap.snapshot();
-            let cur_48k = (raw.len() as f64 * CALIB_SAMPLE_RATE as f64 / sr.max(8000.0) as f64) as usize;
-            let pk = raw
-                .iter()
-                .rev()
-                .take(1024)
-                .map(|v| v.abs())
-                .fold(0.0f32, f32::max);
-            (cur_48k, pk)
+        let (cur_len, peak) = match &capture {
+            CaptureSource::CpalMulti(mc) => {
+                let snap = mc.snapshot();
+                let n = snap.first().map(|v| v.len()).unwrap_or(0);
+                let cur_48k =
+                    (n as f64 * CALIB_SAMPLE_RATE as f64 / mc.sample_rate as f64) as usize;
+                let pk = snap
+                    .iter()
+                    .map(|ch| {
+                        ch.iter()
+                            .rev()
+                            .take(1024)
+                            .map(|v| v.abs())
+                            .fold(0.0f32, f32::max)
+                    })
+                    .fold(0.0f32, f32::max);
+                (cur_48k, pk)
+            }
+            CaptureSource::Pulse(pc) => {
+                let raw = pc.snapshot();
+                let pk = raw
+                    .iter()
+                    .rev()
+                    .take(1024)
+                    .map(|v| v.abs())
+                    .fold(0.0f32, f32::max);
+                (raw.len(), pk)
+            }
+            CaptureSource::EngineTap => {
+                let (raw, sr) = shared.calib_tap.snapshot();
+                let cur_48k =
+                    (raw.len() as f64 * CALIB_SAMPLE_RATE as f64 / sr.max(8000.0) as f64) as usize;
+                let pk = raw
+                    .iter()
+                    .rev()
+                    .take(1024)
+                    .map(|v| v.abs())
+                    .fold(0.0f32, f32::max);
+                (cur_48k, pk)
+            }
         };
 
         let progress = ((cur_len.saturating_sub(locked_start_48k)) as f32
@@ -643,24 +923,29 @@ fn run_live_calibration(
         },
     );
 
-    let (captured_48k, detected_channels, phase_corr, ch_warning) = if let Some(mc) = multi_cap.take() {
-        let snap = mc.snapshot();
-        let scan = pick_best_channels(&snap, mc.sample_rate);
-        (
-            scan.mono_48k,
-            scan.picked_channels,
-            scan.stereo_phase_corr,
-            scan.warning,
-        )
-    } else {
-        let (raw, sr) = shared.calib_tap.stop_and_take();
-        (
-            resample_linear(&raw, sr.round().max(8000.0) as u32, CALIB_SAMPLE_RATE),
-            Vec::new(),
-            None,
-            None,
-        )
+    let (captured_48k, detected_channels, phase_corr, ch_warning) = match &mut capture {
+        CaptureSource::CpalMulti(mc) => {
+            let snap = mc.snapshot();
+            let scan = pick_best_channels(&snap, mc.sample_rate);
+            (
+                scan.mono_48k,
+                scan.picked_channels,
+                scan.stereo_phase_corr,
+                scan.warning,
+            )
+        }
+        CaptureSource::Pulse(pc) => (pc.snapshot(), Vec::new(), None, None),
+        CaptureSource::EngineTap => {
+            let (raw, sr) = shared.calib_tap.stop_and_take();
+            (
+                resample_linear(&raw, sr.round().max(8000.0) as u32, CALIB_SAMPLE_RATE),
+                Vec::new(),
+                None,
+                None,
+            )
+        }
     };
+    drop(capture);
 
     let mut result = calibrate_from_recording(
         &captured_48k,
@@ -671,12 +956,27 @@ fn run_live_calibration(
         &req.tracks_dir,
     )?;
 
+    result.diagnostics.input_used = input_used_label.clone();
     result.diagnostics.roundtrip_latency_ms = measured_latency_ms;
+
+    // Предупреждаем явно, если в акустическом режиме сняли цифровой .monitor вместо микрофона
+    if req.mode == CalibMode::AcousticMic && crate::audio::is_monitor(&input_used_label) {
+        result.diagnostics.warnings.insert(
+            0,
+            format!(
+                "Внимание: запись снята с программного монитора ({input_used_label}), а не с физического микрофона — АЧХ отражает цифровой loopback, а не зал!"
+            ),
+        );
+    }
+
     if !detected_channels.is_empty() {
         result.diagnostics.detected_channels = detected_channels.clone();
         result.diagnostics.stereo_phase_corr = phase_corr;
         result.calibrated_config.input.channels_pick = detected_channels.clone();
-        let ch_names: Vec<String> = detected_channels.iter().map(|c| (c + 1).to_string()).collect();
+        let ch_names: Vec<String> = detected_channels
+            .iter()
+            .map(|c| (c + 1).to_string())
+            .collect();
         result.summary_notes.insert(
             0,
             format!(
@@ -687,6 +987,23 @@ fn run_live_calibration(
     }
     if let Some(w) = ch_warning {
         result.diagnostics.warnings.insert(0, w);
+    }
+
+    // Если пользователь выбрал отдельный вход калибровки и хочет переключить на него основную программу:
+    if req.apply_input_to_config {
+        match &req.input_choice {
+            CalibInputChoice::PulseSource(src) => {
+                result.calibrated_config.input.pulse_source = Some(src.clone());
+                result.calibrated_config.input.device = None;
+                result.calibrated_config.input.prefer_monitor = crate::audio::is_monitor(src);
+            }
+            CalibInputChoice::CpalDevice(dev) => {
+                result.calibrated_config.input.pulse_source = None;
+                result.calibrated_config.input.device = Some(dev.clone());
+                result.calibrated_config.input.prefer_monitor = false;
+            }
+            CalibInputChoice::CurrentEngine => {}
+        }
     }
 
     set_status(&status, LiveCalibStatus::Done(Box::new(result)));
@@ -703,7 +1020,6 @@ mod tests {
         let sr = CALIB_SAMPLE_RATE;
         let pre = generate_preamble(0x0001, PreambleStyle::FullTech);
         let n = pre.len();
-        // 18-канальная симуляция Behringer XR18: 1..16 пустой тихий шум, 17..18 — Main L/R
         let mut chs: Vec<Vec<f32>> = (0..18).map(|_| vec![0.001f32; n]).collect();
         chs[16].copy_from_slice(&pre);
         chs[17].copy_from_slice(&pre);
@@ -713,7 +1029,6 @@ mod tests {
         assert!(scan.stereo_phase_corr.unwrap_or(0.0) > 0.95);
         assert!(scan.warning.is_none());
 
-        // Теперь переворачиваем фазу на канале 18!
         for s in &mut chs[17] {
             *s = -*s;
         }

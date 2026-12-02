@@ -41,6 +41,8 @@ pub struct ChainDiagnostics {
     /// Найденные каналы (для многоканального XR18) и фазовая корреляция стереопары.
     pub detected_channels: Vec<usize>,
     pub stereo_phase_corr: Option<f32>,
+    /// Какой именно вход реально использовался при записи калибровки.
+    pub input_used: String,
     /// Человекочитаемые предупреждения (клиппинг, противофаза, AGC, тихий посыл).
     pub warnings: Vec<String>,
 }

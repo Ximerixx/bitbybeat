@@ -650,7 +650,13 @@ impl eframe::App for App {
         if self.show_osc_channels {
             osc_channels_window(self, ctx);
         }
-        match crate::calib::ui::calib_window(&mut self.calib_ui, ctx, &shared, &self.cfg_edit) {
+        match crate::calib::ui::calib_window(
+            &mut self.calib_ui,
+            ctx,
+            &shared,
+            &self.cfg_edit,
+            &m.device_name,
+        ) {
             crate::calib::ui::CalibUiAction::None => {}
             crate::calib::ui::CalibUiAction::ApplyConfig {
                 config,

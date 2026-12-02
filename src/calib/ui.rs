@@ -3,12 +3,15 @@
 use super::bake::{bake_custom_track, BakeOptions};
 use super::chirp::PreambleStyle;
 use super::io_live::{
-    list_output_devices, LiveCalibHandle, LiveCalibRequest, LiveCalibStatus, OutputDeviceInfo,
+    list_output_devices, CalibInputChoice, CalibOutputChoice, LiveCalibHandle, LiveCalibRequest,
+    LiveCalibStatus, OutputDeviceInfo,
 };
 use super::manifest::{list_available_tracks, CalibTrackEntry};
 use super::optimizer::{CalibMode, CalibResult};
 use super::{export_builtin_tracks, DEFAULT_TRACKS_DIR};
+use crate::audio::{self, DeviceInfo, PulseSink, PulseSource};
 use crate::config::Config;
+use crate::preset::AudioInputKey;
 use crate::shared::Shared;
 use eframe::egui;
 use egui_plot::{Line, Plot, PlotPoints};
@@ -19,12 +22,17 @@ use std::sync::Arc;
 pub struct CalibUiState {
     pub open: bool,
     pub mode: CalibMode,
+    pub input_choice: CalibInputChoice,
+    pub apply_input_to_config: bool,
     pub play_internally: bool,
     pub auto_channel_scan: bool,
     pub preamble_style: PreambleStyle,
+    pub input_devices: Vec<DeviceInfo>,
+    pub pulse_sources: Vec<PulseSource>,
+    pub pulse_sinks: Vec<PulseSink>,
     pub output_devices: Vec<OutputDeviceInfo>,
-    pub selected_out_dev: Option<String>,
-    /// Выходная пара каналов (0-based): `[0, 1]` = 1–2, `[16, 17]` = 17–18 (XR18 Aux).
+    pub output_choice: CalibOutputChoice,
+    /// Выходная пара каналов для CPAL (0-based): `[0, 1]` = 1–2, `[16, 17]` = 17–18 (XR18 Aux).
     pub output_pair: [usize; 2],
     pub tracks: Vec<CalibTrackEntry>,
     pub selected_track_idx: usize,
@@ -42,15 +50,29 @@ impl Default for CalibUiState {
     fn default() -> Self {
         let tracks_dir = DEFAULT_TRACKS_DIR.to_string();
         let tracks = list_available_tracks(std::path::Path::new(&tracks_dir));
+        let input_devices = audio::list_input_devices();
+        let pulse_sources = audio::list_pulse_sources();
+        let pulse_sinks = audio::list_pulse_sinks();
         let output_devices = list_output_devices();
+        // На Linux по умолчанию предлагаем первый PulseAudio sink (как и в основной программе),
+        // иначе — CPAL default.
+        let output_choice = pulse_sinks
+            .first()
+            .map(|s| CalibOutputChoice::PulseSink(s.name.clone()))
+            .unwrap_or(CalibOutputChoice::CpalDefault);
         Self {
             open: false,
             mode: CalibMode::MixerLine,
+            input_choice: CalibInputChoice::CurrentEngine,
+            apply_input_to_config: true,
             play_internally: true,
             auto_channel_scan: true,
             preamble_style: PreambleStyle::FullTech,
+            input_devices,
+            pulse_sources,
+            pulse_sinks,
             output_devices,
-            selected_out_dev: None,
+            output_choice,
             output_pair: [0, 1],
             tracks,
             selected_track_idx: 0,
@@ -68,10 +90,40 @@ impl Default for CalibUiState {
 
 impl CalibUiState {
     pub fn refresh_lists(&mut self) {
+        self.input_devices = audio::list_input_devices();
+        self.pulse_sources = audio::list_pulse_sources();
+        self.pulse_sinks = audio::list_pulse_sinks();
         self.output_devices = list_output_devices();
         self.tracks = list_available_tracks(std::path::Path::new(&self.tracks_dir));
         if self.selected_track_idx >= self.tracks.len() {
             self.selected_track_idx = 0;
+        }
+    }
+
+    /// Автоматически подобрать физический микрофон при переходе в режим «Микрофон ноутбука»,
+    /// чтобы пользователь случайно не откалибровал цифровой `.monitor` loopback.
+    fn pick_physical_mic_if_monitor(&mut self, current_engine_dev: &str) {
+        let is_currently_monitor = match &self.input_choice {
+            CalibInputChoice::CurrentEngine => audio::is_monitor(current_engine_dev),
+            CalibInputChoice::PulseSource(n) => self
+                .pulse_sources
+                .iter()
+                .find(|s| &s.name == n)
+                .map(|s| s.is_monitor)
+                .unwrap_or_else(|| audio::is_monitor(n)),
+            CalibInputChoice::CpalDevice(n) => audio::is_loopback_name(n) || audio::is_monitor(n),
+        };
+        if !is_currently_monitor {
+            return;
+        }
+        if let Some(mic) = self.pulse_sources.iter().find(|s| !s.is_monitor) {
+            self.input_choice = CalibInputChoice::PulseSource(mic.name.clone());
+        } else if let Some(dev) = self
+            .input_devices
+            .iter()
+            .find(|d| !d.is_loopback && !audio::is_monitor(&d.name))
+        {
+            self.input_choice = CalibInputChoice::CpalDevice(dev.name.clone());
         }
     }
 }
@@ -79,14 +131,51 @@ impl CalibUiState {
 /// Действие, которое окно калибровки просит выполнить главное приложение `gui::App`.
 pub enum CalibUiAction {
     None,
-    /// Применить откалиброванный конфиг (с сохранением старого в UndoStack + рестартом аудио при смене каналов).
     ApplyConfig { config: Config, restart_audio: bool },
-    /// Применить и сразу сохранить в указанный файл пресета.
     ApplyAndSave {
         config: Config,
         path: String,
         restart_audio: bool,
     },
+}
+
+fn input_choice_label(
+    choice: &CalibInputChoice,
+    pulse_sources: &[PulseSource],
+    current_engine_dev: &str,
+) -> String {
+    match choice {
+        CalibInputChoice::CurrentEngine => {
+            if current_engine_dev.is_empty() || current_engine_dev == "-" {
+                "Как в основной программе (текущий вход)".into()
+            } else {
+                format!("Текущий вход движка ({current_engine_dev})")
+            }
+        }
+        CalibInputChoice::PulseSource(name) => {
+            if let Some(s) = pulse_sources.iter().find(|p| &p.name == name) {
+                let tag = if s.is_monitor { "monitor" } else { "микрофон" };
+                format!("Pulse [{tag}]: {}", s.label())
+            } else {
+                format!("Pulse: {name}")
+            }
+        }
+        CalibInputChoice::CpalDevice(name) => format!("CPAL: {name}"),
+    }
+}
+
+fn output_choice_label(choice: &CalibOutputChoice, pulse_sinks: &[PulseSink]) -> String {
+    match choice {
+        CalibOutputChoice::CpalDefault => "CPAL: По умолчанию (default)".into(),
+        CalibOutputChoice::PulseSink(name) => {
+            if let Some(s) = pulse_sinks.iter().find(|p| &p.name == name) {
+                format!("Pulse: {}", s.label())
+            } else {
+                format!("Pulse: {name}")
+            }
+        }
+        CalibOutputChoice::CpalDevice(name) => format!("CPAL: {name}"),
+    }
 }
 
 /// Отрисовать окно мастера калибровки площадки.
@@ -95,12 +184,12 @@ pub fn calib_window(
     ctx: &egui::Context,
     shared: &Arc<Shared>,
     current_cfg: &Config,
+    current_engine_dev: &str,
 ) -> CalibUiAction {
     if !state.open {
         return CalibUiAction::None;
     }
 
-    // Опрашиваем живую сессию (если запущена)
     let mut live_status = LiveCalibStatus::Idle;
     if let Some(ref handle) = state.live {
         live_status = handle.status();
@@ -118,7 +207,6 @@ pub fn calib_window(
                 state.live = None;
             }
             _ => {
-                // Во время активной записи просим частую перерисовку прогресса
                 ctx.request_repaint_after(std::time::Duration::from_millis(80));
             }
         }
@@ -131,11 +219,11 @@ pub fn calib_window(
     egui::Window::new("Калибровка площадки (XR18 / Микрофон)")
         .open(&mut open)
         .resizable(true)
-        .default_size([720.0, 620.0])
+        .default_size([760.0, 660.0])
         .show(ctx, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
-                // ── Шаг 1: режим тракта и способ запуска ──
-                ui.heading("1. Тракт и способ запуска");
+                // ── Шаг 1: режим тракта, вход (чем слушать) и выход (куда играть) ──
+                ui.heading("1. Тракт, вход и выход");
                 ui.horizontal(|ui| {
                     ui.add_enabled_ui(!is_busy, |ui| {
                         ui.selectable_value(
@@ -143,12 +231,106 @@ pub fn calib_window(
                             CalibMode::MixerLine,
                             "Через пульт / линию (XR18)",
                         );
-                        ui.selectable_value(
-                            &mut state.mode,
-                            CalibMode::AcousticMic,
-                            "Без пульта — микрофоном ноутбука",
-                        );
+                        if ui
+                            .selectable_value(
+                                &mut state.mode,
+                                CalibMode::AcousticMic,
+                                "Без пульта — микрофоном ноутбука",
+                            )
+                            .clicked()
+                        {
+                            state.pick_physical_mic_if_monitor(current_engine_dev);
+                        }
                     });
+                    if ui.add_enabled(!is_busy, egui::Button::new("обновить устройства")).clicked() {
+                        state.refresh_lists();
+                    }
+                });
+
+                ui.add_space(4.0);
+                // ── Вход калибровки (чем слушать!) ──
+                ui.add_enabled_ui(!is_busy, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Вход (чем слушать):");
+                        let in_label = input_choice_label(
+                            &state.input_choice,
+                            &state.pulse_sources,
+                            current_engine_dev,
+                        );
+                        egui::ComboBox::from_id_salt("calib_in_dev")
+                            .selected_text(in_label)
+                            .width(420.0)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut state.input_choice,
+                                    CalibInputChoice::CurrentEngine,
+                                    input_choice_label(
+                                        &CalibInputChoice::CurrentEngine,
+                                        &state.pulse_sources,
+                                        current_engine_dev,
+                                    ),
+                                );
+                                // Сначала физические микрофоны PulseAudio, потом .monitor
+                                if !state.pulse_sources.is_empty() {
+                                    ui.separator();
+                                    ui.weak("— PulseAudio / PipeWire (физические входы) —");
+                                    for s in state.pulse_sources.iter().filter(|s| !s.is_monitor) {
+                                        ui.selectable_value(
+                                            &mut state.input_choice,
+                                            CalibInputChoice::PulseSource(s.name.clone()),
+                                            format!("Pulse [микрофон]: {}", s.label()),
+                                        );
+                                    }
+                                    ui.weak("— PulseAudio / PipeWire (мониторы / loopback) —");
+                                    for s in state.pulse_sources.iter().filter(|s| s.is_monitor) {
+                                        ui.selectable_value(
+                                            &mut state.input_choice,
+                                            CalibInputChoice::PulseSource(s.name.clone()),
+                                            format!("Pulse [monitor]: {}", s.label()),
+                                        );
+                                    }
+                                }
+                                if !state.input_devices.is_empty() {
+                                    ui.separator();
+                                    ui.weak("— CPAL (ALSA / WASAPI — для XR18 18ch) —");
+                                    for d in &state.input_devices {
+                                        if d.is_loopback {
+                                            continue;
+                                        }
+                                        ui.selectable_value(
+                                            &mut state.input_choice,
+                                            CalibInputChoice::CpalDevice(d.name.clone()),
+                                            format!("CPAL: {} [{}ch]", d.name, d.channels),
+                                        );
+                                    }
+                                }
+                            });
+                    });
+
+                    // Подсветка, если в акустическом режиме выбран цифровой .monitor
+                    let selected_is_monitor = match &state.input_choice {
+                        CalibInputChoice::CurrentEngine => audio::is_monitor(current_engine_dev),
+                        CalibInputChoice::PulseSource(n) => state
+                            .pulse_sources
+                            .iter()
+                            .find(|s| &s.name == n)
+                            .map(|s| s.is_monitor)
+                            .unwrap_or_else(|| audio::is_monitor(n)),
+                        CalibInputChoice::CpalDevice(n) => audio::is_monitor(n),
+                    };
+                    if state.mode == CalibMode::AcousticMic && selected_is_monitor {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(255, 130, 80),
+                            "⚠ Выбран программный .monitor (loopback)! Он снимет ровную цифровую АЧХ вместо микрофона — выбери [микрофон] выше.",
+                        );
+                    }
+
+                    if !matches!(state.input_choice, CalibInputChoice::CurrentEngine) {
+                        ui.checkbox(
+                            &mut state.apply_input_to_config,
+                            "При применении пресета также переключить основной вход программы на этот источник",
+                        );
+                    }
                 });
 
                 if state.mode == CalibMode::MixerLine {
@@ -156,64 +338,73 @@ pub fn calib_window(
                         !is_busy,
                         egui::Checkbox::new(
                             &mut state.auto_channel_scan,
-                            "Auto-Channel Finder (сканировать все 18 каналов XR18 и проверить фазу L/R)",
+                            "Auto-Channel Finder (сканировать все 18 каналов XR18 на CPAL и проверить фазу L/R)",
                         ),
                     );
-                    if current_cfg.input.pulse_source.is_some() {
-                        ui.colored_label(
-                            egui::Color32::from_rgb(255, 200, 90),
-                            "Совет для XR18: сейчас выбран PulseAudio (моно). Для 18-канального автопоиска выбери cpal-устройство XR18 в левой панели.",
-                        );
-                    }
                 } else {
                     ui.weak("Акустический режим: замеряет срез НЧ капсюля ноутбука, дистанцию до порталов, гул зала (RT20) и проверяет системный шумодав ОС.");
                 }
 
                 ui.add_space(6.0);
+                // ── Выход калибровки (куда играть!) ──
                 ui.horizontal(|ui| {
                     ui.add_enabled_ui(!is_busy, |ui| {
-                        ui.radio_value(&mut state.play_internally, true, "Проиграть отсюда (cpal out)");
-                        ui.radio_value(&mut state.play_internally, false, "Жду внешний плеер (флешка/DAW/телефон)");
+                        ui.radio_value(&mut state.play_internally, true, "Проиграть отсюда");
+                        ui.radio_value(
+                            &mut state.play_internally,
+                            false,
+                            "Жду внешний плеер (флешка / DAW / телефон)",
+                        );
                     });
                 });
 
                 if state.play_internally {
                     ui.add_enabled_ui(!is_busy, |ui| {
                         ui.horizontal(|ui| {
-                            ui.label("Выход:");
-                            let out_label = state
-                                .selected_out_dev
-                                .as_deref()
-                                .unwrap_or("По умолчанию (default)");
+                            ui.label("Выход (куда играть):");
+                            let out_label =
+                                output_choice_label(&state.output_choice, &state.pulse_sinks);
                             egui::ComboBox::from_id_salt("calib_out_dev")
                                 .selected_text(out_label)
-                                .width(280.0)
+                                .width(420.0)
                                 .show_ui(ui, |ui| {
+                                    if !state.pulse_sinks.is_empty() {
+                                        ui.weak("— PulseAudio / PipeWire (pacat) —");
+                                        for s in &state.pulse_sinks {
+                                            ui.selectable_value(
+                                                &mut state.output_choice,
+                                                CalibOutputChoice::PulseSink(s.name.clone()),
+                                                format!("Pulse: {}", s.label()),
+                                            );
+                                        }
+                                        ui.separator();
+                                    }
+                                    ui.weak("— CPAL (ALSA / WASAPI — для XR18 18ch) —");
                                     ui.selectable_value(
-                                        &mut state.selected_out_dev,
-                                        None,
-                                        "По умолчанию (default)",
+                                        &mut state.output_choice,
+                                        CalibOutputChoice::CpalDefault,
+                                        "CPAL: По умолчанию (default)",
                                     );
                                     for d in &state.output_devices {
                                         ui.selectable_value(
-                                            &mut state.selected_out_dev,
-                                            Some(d.name.clone()),
-                                            format!("{} [{}ch]", d.name, d.channels),
+                                            &mut state.output_choice,
+                                            CalibOutputChoice::CpalDevice(d.name.clone()),
+                                            format!("CPAL: {} [{}ch]", d.name, d.channels),
                                         );
                                     }
                                 });
-                            if ui.button("обновить").clicked() {
-                                state.refresh_lists();
-                            }
                         });
 
-                        // Выбор выходной пары каналов (для XR18 USB Returns 17/18 или 1/2)
-                        let out_ch = state
-                            .selected_out_dev
-                            .as_ref()
-                            .and_then(|name| state.output_devices.iter().find(|d| &d.name == name))
-                            .map(|d| d.channels as usize)
-                            .unwrap_or(2);
+                        // Выбор выходной пары каналов (актуально для многоканальных CPAL-выходов, напр. XR18 17–18)
+                        let out_ch = match &state.output_choice {
+                            CalibOutputChoice::CpalDevice(name) => state
+                                .output_devices
+                                .iter()
+                                .find(|d| &d.name == name)
+                                .map(|d| d.channels as usize)
+                                .unwrap_or(2),
+                            _ => 2,
+                        };
                         if out_ch > 2 {
                             ui.horizontal(|ui| {
                                 ui.label("Пара каналов вывода:");
@@ -260,7 +451,7 @@ pub fn calib_window(
                             .unwrap_or("(нет треков)");
                         egui::ComboBox::from_id_salt("calib_track_select")
                             .selected_text(cur_title)
-                            .width(380.0)
+                            .width(400.0)
                             .show_ui(ui, |ui| {
                                 for (idx, tr) in state.tracks.iter().enumerate() {
                                     ui.selectable_value(
@@ -275,13 +466,24 @@ pub fn calib_window(
                                     );
                                 }
                             });
-                        if ui.button("Обновить список").clicked() {
+                        if ui.button("Обновить").clicked() {
                             state.refresh_lists();
                         }
-                        if ui.button("Экспорт WAV").on_hover_text("Выгрузить встроенные синтетические WAV + .cal.ron в calib_tracks/ для внешнего плеера").clicked() {
-                            match export_builtin_tracks(std::path::Path::new(&state.tracks_dir), state.preamble_style) {
+                        if ui
+                            .button("Экспорт WAV")
+                            .on_hover_text("Выгрузить встроенные синтетические WAV + .cal.ron в calib_tracks/ для внешнего плеера")
+                            .clicked()
+                        {
+                            match export_builtin_tracks(
+                                std::path::Path::new(&state.tracks_dir),
+                                state.preamble_style,
+                            ) {
                                 Ok(v) => {
-                                    state.bake_status = format!("Экспортировано {} WAV в {}/", v.len(), state.tracks_dir);
+                                    state.bake_status = format!(
+                                        "Экспортировано {} WAV в {}/",
+                                        v.len(),
+                                        state.tracks_dir
+                                    );
                                     state.refresh_lists();
                                 }
                                 Err(e) => state.bake_status = format!("Ошибка экспорта: {e}"),
@@ -291,18 +493,33 @@ pub fn calib_window(
 
                     ui.horizontal(|ui| {
                         ui.label("Стиль преамбулы:");
-                        ui.radio_value(&mut state.preamble_style, PreambleStyle::FullTech, "FullTech (саундчек)");
-                        ui.radio_value(&mut state.preamble_style, PreambleStyle::StealthClub, "StealthClub (мягко при людях)");
+                        ui.radio_value(
+                            &mut state.preamble_style,
+                            PreambleStyle::FullTech,
+                            "FullTech (саундчек)",
+                        );
+                        ui.radio_value(
+                            &mut state.preamble_style,
+                            PreambleStyle::StealthClub,
+                            "StealthClub (мягко при людях)",
+                        );
                     });
 
                     ui.collapsing("Подготовить свой любимый трек (.mp3 / .wav / .flac)", |ui| {
                         ui.horizontal(|ui| {
                             ui.label("Файл:");
-                            ui.add(egui::TextEdit::singleline(&mut state.bake_input_path).desired_width(340.0));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut state.bake_input_path)
+                                    .desired_width(360.0),
+                            );
                         });
                         ui.horizontal(|ui| {
                             ui.label("Длина фрагмента, с:");
-                            ui.add(egui::DragValue::new(&mut state.bake_duration_s).range(12.0..=55.0).speed(1.0));
+                            ui.add(
+                                egui::DragValue::new(&mut state.bake_duration_s)
+                                    .range(12.0..=55.0)
+                                    .speed(1.0),
+                            );
                             if ui.button("Запечь в calib_tracks/").clicked() {
                                 let opts = BakeOptions {
                                     input_path: PathBuf::from(state.bake_input_path.trim()),
@@ -349,12 +566,14 @@ pub fn calib_window(
                         {
                             let req = LiveCalibRequest {
                                 mode: state.mode,
+                                input_choice: state.input_choice.clone(),
                                 play_internally: state.play_internally,
-                                output_device: state.selected_out_dev.clone(),
+                                output_choice: state.output_choice.clone(),
                                 output_pair: state.output_pair,
                                 preamble_style: state.preamble_style,
                                 selected_track: state.tracks.get(state.selected_track_idx).cloned(),
                                 auto_channel_scan: state.auto_channel_scan,
+                                apply_input_to_config: state.apply_input_to_config,
                                 tracks_dir: PathBuf::from(&state.tracks_dir),
                                 base_config: current_cfg.clone(),
                             };
@@ -362,7 +581,10 @@ pub fn calib_window(
                             state.live = Some(LiveCalibHandle::start(Arc::clone(shared), req));
                         }
                     } else if ui
-                        .button(egui::RichText::new("⏹ Отмена").color(egui::Color32::from_rgb(255, 110, 90)))
+                        .button(
+                            egui::RichText::new("⏹ Отмена")
+                                .color(egui::Color32::from_rgb(255, 110, 90)),
+                        )
                         .clicked()
                     {
                         if let Some(ref h) = state.live {
@@ -379,9 +601,13 @@ pub fn calib_window(
                         playing_internal,
                     } => {
                         let msg = if *playing_internal {
-                            format!("Воспроизвожу преамбулу и ловлю стартовый чирп... ({elapsed_s:.1} с)")
+                            format!(
+                                "Воспроизвожу преамбулу и ловлю стартовый чирп... ({elapsed_s:.1} с)"
+                            )
                         } else {
-                            format!("Жду стартовый чирп внешнего трека на входе... ({elapsed_s:.1} с)")
+                            format!(
+                                "Жду стартовый чирп внешнего трека на входе... ({elapsed_s:.1} с)"
+                            )
                         };
                         ui.colored_label(egui::Color32::from_rgb(120, 210, 255), msg);
                         ui.add(
@@ -401,7 +627,11 @@ pub fn calib_window(
                         ui.add(
                             egui::ProgressBar::new(*progress)
                                 .show_percentage()
-                                .text(format!("запись {:.0}% (пик {:.3})", progress * 100.0, input_peak)),
+                                .text(format!(
+                                    "запись {:.0}% (пик {:.3})",
+                                    progress * 100.0,
+                                    input_peak
+                                )),
                         );
                     }
                     LiveCalibStatus::Optimizing { track_title } => {
@@ -414,7 +644,10 @@ pub fn calib_window(
                 }
 
                 if let Some(err) = &state.last_error {
-                    ui.colored_label(egui::Color32::from_rgb(255, 100, 90), format!("Ошибка: {err}"));
+                    ui.colored_label(
+                        egui::Color32::from_rgb(255, 100, 90),
+                        format!("Ошибка: {err}"),
+                    );
                 }
 
                 // ── Шаг 3: диагностика площадки и сравнение До -> После ──
@@ -422,31 +655,44 @@ pub fn calib_window(
                     ui.separator();
                     ui.heading(format!("3. Результат: {}", res.track_title));
 
-                    // Карточка паспорта тракта
                     ui.group(|ui| {
                         let d = &res.diagnostics;
+                        if !d.input_used.is_empty() {
+                            ui.strong(format!("Записано с входа: {}", d.input_used));
+                        }
                         let mut info = format!(
                             "Пик: {:.1} dBFS  |  SNR: {:.1} дБ  |  Срез НЧ: {:.0} Гц  |  RT20 (L/H): {:.2}/{:.2} с  |  Drift: {:.4}",
-                            d.peak_dbfs, d.snr_db, d.f_low_knee_hz, d.rt20_low_s, d.rt20_high_s, d.clock_stretch
+                            d.peak_dbfs,
+                            d.snr_db,
+                            d.f_low_knee_hz,
+                            d.rt20_low_s,
+                            d.rt20_high_s,
+                            d.clock_stretch
                         );
                         if let Some(lat) = d.roundtrip_latency_ms {
                             info.push_str(&format!("  |  Задержка: ~{lat:.0} мс"));
                         }
                         if !d.detected_channels.is_empty() {
-                            let chs: Vec<String> = d.detected_channels.iter().map(|c| (c + 1).to_string()).collect();
+                            let chs: Vec<String> = d
+                                .detected_channels
+                                .iter()
+                                .map(|c| (c + 1).to_string())
+                                .collect();
                             info.push_str(&format!("  |  Каналы: [{}]", chs.join(",")));
                         }
                         ui.label(info);
 
                         for w in &d.warnings {
-                            ui.colored_label(egui::Color32::from_rgb(255, 180, 70), format!("⚠ {w}"));
+                            ui.colored_label(
+                                egui::Color32::from_rgb(255, 180, 70),
+                                format!("⚠ {w}"),
+                            );
                         }
                         for n in &res.summary_notes {
                             ui.weak(format!("• {n}"));
                         }
                     });
 
-                    // График измеренной АЧХ H(f)
                     if !res.diagnostics.freq_response_db.is_empty() {
                         let pts: PlotPoints = res
                             .diagnostics
@@ -456,7 +702,7 @@ pub fn calib_window(
                             .collect();
                         ui.label("Измеренная АЧХ тракта (log10 Гц: 1.7=50Гц, 2.0=100Гц, 3.0=1кГц, 4.0=10кГц; отн. дБ):");
                         Plot::new("calib_fr_plot")
-                            .height(120.0)
+                            .height(130.0)
                             .allow_drag(false)
                             .allow_zoom(false)
                             .show(ui, |plot_ui| {
@@ -468,7 +714,6 @@ pub fn calib_window(
                             });
                     }
 
-                    // Таблица точности ДО -> ПОСЛЕ
                     egui::Grid::new("calib_score_grid")
                         .striped(true)
                         .min_col_width(110.0)
@@ -513,8 +758,8 @@ pub fn calib_window(
                         });
 
                     ui.add_space(6.0);
-                    let need_restart = res.calibrated_config.input.channels_pick
-                        != current_cfg.input.channels_pick;
+                    let need_restart = AudioInputKey::from(&res.calibrated_config.input)
+                        != AudioInputKey::from(&current_cfg.input);
                     ui.horizontal(|ui| {
                         if ui
                             .button(egui::RichText::new("✓ Применить пресет").strong())
