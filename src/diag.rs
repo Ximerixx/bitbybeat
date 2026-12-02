@@ -116,7 +116,6 @@ impl LogBus {
     }
 
     /// Монотонная версия журнала (растёт на каждом `push` и `clear`).
-    #[allow(dead_code)] // используется кешем консоли в gui.rs на шаге интеграции
     pub fn version(&self) -> u64 {
         self.version.load(Ordering::Acquire)
     }

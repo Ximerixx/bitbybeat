@@ -12,12 +12,10 @@ pub struct ControlOut {
     pub high_gain: f32,
     pub kick_thresh: f32,
     pub snare_thresh: f32,
-    pub rythm_thresh: f32,
     pub lag_value: f32,
     /// Выходы мапперов ДО сигмоиды (вход сигмоиды) — для графиков в GUI.
     pub kick_x: f32,
     pub snare_x: f32,
-    pub rythm_x: f32,
 }
 
 /// Состояние контроллера (держит stateful lag).
@@ -42,7 +40,6 @@ impl Controller {
 
         let kick_x = cfg.kick_map.apply(l);
         let snare_x = cfg.snare_map.apply(l);
-        let rythm_x = cfg.rythm_map.apply(l);
 
         ControlOut {
             low_gain: cfg.low_gain.apply(l),
@@ -50,11 +47,9 @@ impl Controller {
             high_gain,
             kick_thresh: cfg.kick_sigmoid.eval(kick_x),   // R4: сигмоида вкл/выкл внутри eval
             snare_thresh: cfg.snare_sigmoid.eval(snare_x),
-            rythm_thresh: cfg.rythm_sigmoid.eval(rythm_x),
             lag_value: l,
             kick_x,
             snare_x,
-            rythm_x,
         }
     }
 }

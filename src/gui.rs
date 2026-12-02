@@ -34,7 +34,7 @@ pub struct App {
     sig_win: [bool; 2],
     show_console: bool,
     console_cache: Vec<diag::LogEntry>,
-    console_cache_at: Option<Instant>,
+    console_cache_ver: Option<u64>,
     log_debug: bool,
     log_info: bool,
     log_warning: bool,
@@ -74,7 +74,7 @@ impl App {
             sig_win: [false; 2],
             show_console: false,
             console_cache: Vec::new(),
-            console_cache_at: None,
+            console_cache_ver: None,
             log_debug: false,
             log_info: true,
             log_warning: true,
@@ -308,13 +308,10 @@ fn restart_button(ui: &mut egui::Ui, pending: bool) -> egui::Response {
 }
 
 fn refresh_console_cache(app: &mut App, force: bool) {
-    // TODO(integrator): переключить кеш консоли на logs.version() из diag.rs.
-    let stale = app
-        .console_cache_at
-        .is_none_or(|t| t.elapsed().as_secs_f32() >= 0.2);
-    if force || stale {
+    let ver = app.shared.logs.version();
+    if force || app.console_cache_ver != Some(ver) {
         app.console_cache = app.shared.logs.snapshot();
-        app.console_cache_at = Some(Instant::now());
+        app.console_cache_ver = Some(ver);
     }
 }
 

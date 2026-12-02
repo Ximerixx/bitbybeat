@@ -52,6 +52,7 @@ impl ProbeId {
 /// История сырых входов; выход для мапперов пересчитывается текущим конфигом.
 pub struct ProbeHistory {
     last_frame: u64,
+    raw_input_rms: VecDeque<f32>,
     input_rms: VecDeque<f32>,
     lag: VecDeque<f32>,
     band_rms: [VecDeque<f32>; 3],
@@ -66,6 +67,7 @@ impl ProbeHistory {
     pub fn new() -> Self {
         Self {
             last_frame: 0,
+            raw_input_rms: VecDeque::with_capacity(HIST),
             input_rms: VecDeque::with_capacity(HIST),
             lag: VecDeque::with_capacity(HIST),
             band_rms: [VecDeque::with_capacity(HIST), VecDeque::with_capacity(HIST), VecDeque::with_capacity(HIST)],
@@ -82,6 +84,7 @@ impl ProbeHistory {
             return;
         }
         self.last_frame = m.compute_frame_id;
+        push_cap(&mut self.raw_input_rms, m.raw_input_rms);
         push_cap(&mut self.input_rms, m.input_rms);
         push_cap(&mut self.lag, m.control.lag_value);
         for i in 0..3 {
@@ -109,11 +112,10 @@ fn push_cap(q: &mut VecDeque<f32>, v: f32) {
 }
 
 fn live(id: ProbeId, m: &Metrics, cfg: &Config) -> (f32, f32) {
-    // TODO(integrator): для ProbeId::InputGain перевести вход на m.raw_input_rms после мержа Пака 1.
     let rms = m.input_rms;
     let lag = m.control.lag_value;
     match id {
-        ProbeId::InputGain => (rms, cfg.input_gain.apply(rms)),
+        ProbeId::InputGain => (m.raw_input_rms, m.input_rms),
         ProbeId::DspRms => (rms, cfg.dsp_gain.apply(rms)),
         ProbeId::Corr => (rms, cfg.control.corr_gain.apply(rms)),
         ProbeId::Lag => (cfg.control.corr_gain.apply(rms), lag),
@@ -137,7 +139,8 @@ fn live(id: ProbeId, m: &Metrics, cfg: &Config) -> (f32, f32) {
 
 fn series_in(id: ProbeId, h: &ProbeHistory) -> &VecDeque<f32> {
     match id {
-        ProbeId::InputGain | ProbeId::DspRms | ProbeId::Corr => &h.input_rms,
+        ProbeId::InputGain => &h.raw_input_rms,
+        ProbeId::DspRms | ProbeId::Corr => &h.input_rms,
         ProbeId::Lag => &h.input_rms,
         ProbeId::Band(i) => &h.band_rms[i.min(2) as usize],
         ProbeId::GainLow | ProbeId::GainMid | ProbeId::GainHigh | ProbeId::KickMap | ProbeId::SnareMap => &h.lag,
@@ -737,5 +740,26 @@ mod tests {
         let m = metrics_frame(5, 0.37, 0.81);
         let cfg = Config::default();
         assert_eq!(live(ProbeId::Spectrum, &m, &cfg), (0.37, 0.81));
+    }
+
+    #[test]
+    fn live_input_gain_uses_raw_rms_without_double_applying_gain() {
+        let mut m = Metrics {
+            compute_frame_id: 1,
+            raw_input_rms: 0.2,
+            input_rms: 0.6,
+            ..Default::default()
+        };
+        let mut cfg = Config::default();
+        cfg.input_gain.gain = 3.0;
+        assert_eq!(live(ProbeId::InputGain, &m, &cfg), (0.2, 0.6));
+
+        let mut h = ProbeHistory::new();
+        h.push(&m);
+        assert_eq!(series_in(ProbeId::InputGain, &h).back().copied(), Some(0.2));
+        m.compute_frame_id = 2;
+        m.raw_input_rms = 0.25;
+        h.push(&m);
+        assert_eq!(series_in(ProbeId::InputGain, &h).len(), 2);
     }
 }
