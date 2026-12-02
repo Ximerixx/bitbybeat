@@ -535,6 +535,39 @@ impl DspPipeline {
     }
 }
 
+/// Ключ параметров фильтров полос: только от них зависят коэффициенты `BiquadCascade`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BandFilterKey {
+    bands: Vec<(crate::config::FilterKind, u32, u32, u32)>,
+    sample_rate_bits: u32,
+}
+
+fn canonical_f32_bits(v: f32) -> u32 {
+    if v == 0.0 {
+        0
+    } else {
+        v.to_bits()
+    }
+}
+
+fn band_filter_key(bands: &[crate::config::BandCfg], sample_rate: f32) -> BandFilterKey {
+    BandFilterKey {
+        bands: bands
+            .iter()
+            .take(3)
+            .map(|b| {
+                (
+                    b.kind,
+                    canonical_f32_bits(b.cutoff_hz),
+                    canonical_f32_bits(b.rolloff_db_oct),
+                    canonical_f32_bits(b.resonance),
+                )
+            })
+            .collect(),
+        sample_rate_bits: canonical_f32_bits(sample_rate),
+    }
+}
+
 fn run(shared: Arc<Shared>) {
     let mut sample_rate = 48000.0f32;
     let cfg0 = shared.config.load();
@@ -548,6 +581,7 @@ fn run(shared: Arc<Shared>) {
     warn_incomplete_config(&cfg0);
     let mut pipeline = DspPipeline::new(&cfg0.bands, sample_rate);
     let mut last_cfg_version = shared.config.version();
+    let mut last_filter_key = band_filter_key(&cfg0.bands, sample_rate);
     let mut trigger_state = TriggerState::default();
     let mut frame_id: u64 = 0;
 
@@ -573,6 +607,7 @@ fn run(shared: Arc<Shared>) {
             sample_rate = sr;
             let rcfg = shared.config.load();
             pipeline.reset_on_audio_restart(&rcfg.bands, sample_rate);
+            last_filter_key = band_filter_key(&rcfg.bands, sample_rate);
             trigger_state = TriggerState::default();
             shared.timeline.reset();
             diag::debug(
@@ -586,9 +621,13 @@ fn run(shared: Arc<Shared>) {
         let cfg_version = shared.config.version();
         if cfg_version != last_cfg_version {
             warn_incomplete_config(&cfg);
-            pipeline.band_bank.redesign(&cfg.bands, sample_rate);
+            let filter_key = band_filter_key(&cfg.bands, sample_rate);
+            if filter_key != last_filter_key {
+                pipeline.band_bank.redesign(&cfg.bands, sample_rate);
+                last_filter_key = filter_key;
+                diag::debug("engine", format!("config v{cfg_version}: band_bank redesign"));
+            }
             last_cfg_version = cfg_version;
-            diag::debug("engine", format!("config v{cfg_version}: band_bank redesign"));
         }
 
         incoming.clear();
@@ -925,5 +964,46 @@ mod tests {
         assert_eq!(out.triggers_snare.0, 1.0, "s4 impulse from hop 1 must be latched");
         // ВЧ-фильтр 3500 Гц затухает за пару миллисекунд — к 3-му хопу gate уже 0, а импульс сохранён.
         assert_eq!(out.snare.0, 0.0, "latest snare gate on silent hop 3 should be 0");
+    }
+
+    #[test]
+    fn band_filter_key_ignores_non_filter_changes() {
+        let base = Config::default();
+        let k0 = band_filter_key(&base.bands, 48_000.0);
+
+        let mut tweaked = base.clone();
+        tweaked.osc.port = 9999;
+        tweaked.gui_rate_hz = 60.0;
+        tweaked.bands[0].gain = 12.3;
+        tweaked.bands[1].add = 0.5;
+        tweaked.bands[2].threshold = 0.9;
+        tweaked.bands[0].pregain = 8.0;
+        tweaked.bands[1].smooth_s = 1.5;
+        tweaked.bands[2].active = false;
+        assert_eq!(band_filter_key(&tweaked.bands, 48_000.0), k0);
+    }
+
+    #[test]
+    fn band_filter_key_changes_on_filter_or_sample_rate_update() {
+        let base = Config::default();
+        let k0 = band_filter_key(&base.bands, 48_000.0);
+
+        let mut c1 = base.clone();
+        c1.bands[0].cutoff_hz += 10.0;
+        assert_ne!(band_filter_key(&c1.bands, 48_000.0), k0);
+
+        let mut c2 = base.clone();
+        c2.bands[0].kind = crate::config::FilterKind::HighPass;
+        assert_ne!(band_filter_key(&c2.bands, 48_000.0), k0);
+
+        let mut c3 = base.clone();
+        c3.bands[1].rolloff_db_oct = 48.0;
+        assert_ne!(band_filter_key(&c3.bands, 48_000.0), k0);
+
+        let mut c4 = base.clone();
+        c4.bands[2].resonance = 2.5;
+        assert_ne!(band_filter_key(&c4.bands, 48_000.0), k0);
+
+        assert_ne!(band_filter_key(&base.bands, 44_100.0), k0);
     }
 }
