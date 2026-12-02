@@ -32,7 +32,7 @@ impl OscSender {
                 })
             }
             crate::config::OscTransport::Tcp => {
-                let stream = TcpStream::connect(&addr).context("OSC TCP connect")?;
+                let stream = TcpStream::connect(addr).context("OSC TCP connect")?;
                 if let Err(e) = stream.set_nodelay(true) {
                     // Не фатально: соединение работает, но пакеты могут буферизоваться Nagle.
                     diag::warn("osc", format!("tcp set_nodelay failed: {e}"));
@@ -333,7 +333,7 @@ fn run(shared: Arc<Shared>) {
                     stale_dropped += dropped;
                     // Одиночные потери — норма при смене темпа; поток означает, что kick
                     // не детектится и фаза стоит.
-                    if stale_dropped == 1 || stale_dropped % 100 == 0 {
+                    if stale_dropped == 1 || stale_dropped.is_multiple_of(100) {
                         diag::warn(
                             "osc",
                             format!("импульсов не дождалось своей фазы: {stale_dropped}"),
@@ -477,7 +477,7 @@ mod tests {
         }
     }
 
-    fn find_float_msgs<'a>(packets: &'a [OscPacket], addr: &str) -> Vec<f32> {
+    fn find_float_msgs(packets: &[OscPacket], addr: &str) -> Vec<f32> {
         packets
             .iter()
             .filter_map(|p| match p {

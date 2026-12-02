@@ -436,7 +436,7 @@ impl AudioInput {
         let err_fn = move |e: cpal::Error| match e.kind() {
             cpal::ErrorKind::Xrun => {
                 let n = xruns.fetch_add(1, Ordering::Relaxed) + 1;
-                if n == 1 || n % 100 == 0 {
+                if n == 1 || n.is_multiple_of(100) {
                     crate::diag::warn("audio", format!("пропуск буфера (xrun), всего {n}"));
                 }
             }
@@ -448,7 +448,7 @@ impl AudioInput {
             return Err(anyhow!("устройство {name} сообщило 0 входных каналов"));
         }
         // Нулевая частота дискретизации разошлась бы по DSP делением на ноль (NaN в фильтрах).
-        if !(sample_rate > 0.0) {
+        if !sample_rate.is_finite() || sample_rate <= 0.0 {
             return Err(anyhow!("устройство {name} сообщило некорректную частоту: {sample_rate}"));
         }
 

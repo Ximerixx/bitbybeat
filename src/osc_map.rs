@@ -247,8 +247,7 @@ mod tests {
 
     #[test]
     fn clip_low_at_zero() {
-        let mut osc = OscCfg::default();
-        osc.clip_levels_at_zero = true;
+        let osc = OscCfg { clip_levels_at_zero: true, ..Default::default() };
         let ch = [OscChannel {
             address: "low".into(),
             value: -0.4,
