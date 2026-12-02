@@ -96,6 +96,33 @@ fn quantize_phase(phase: f32, grid: f32) -> f32 {
     ((phase / g).round() * g).clamp(0.0, 1.0)
 }
 
+/// Только счётчики долей (4/8/16) квантуются по фазовой сетке такта;
+/// базовые `kick`/`snare`/`rythm` уходят на ближайшем тике OSC без задержки.
+fn is_quantized_trigger(addr: &str) -> bool {
+    matches!(
+        addr,
+        "trigger4k" | "trigger8k" | "trigger16k" | "trigger4s" | "trigger8s" | "trigger16s"
+    )
+}
+
+/// При `immediate_triggers == true` отдаёт `snapshot.pulses` ровно один раз на `frame_id`,
+/// чтобы при `osc_rate > compute_rate` один кадр не порождал дублей.
+fn take_immediate_pulses<'a>(
+    snapshot: &'a OscSnapshot,
+    immediate_triggers: bool,
+    last_immediate_frame_id: &mut Option<u64>,
+) -> &'a [TriggerPulse] {
+    if !immediate_triggers {
+        *last_immediate_frame_id = None;
+        return &[];
+    }
+    if *last_immediate_frame_id == Some(snapshot.frame_id) {
+        return &[];
+    }
+    *last_immediate_frame_id = Some(snapshot.frame_id);
+    &snapshot.pulses
+}
+
 fn sleep_until(deadline: Instant) {
     let now = Instant::now();
     if deadline > now {
@@ -135,29 +162,43 @@ fn build_bundle_packets(
     }
 
     let sent = channels_for_send(&snapshot.channels, osc);
-    let mut already: std::collections::HashMap<String, f32> = std::collections::HashMap::new();
-    for (addr, val) in &sent {
-        packets.push(osc_float(addr, *val));
-        already.insert(addr.clone(), *val);
+    let mut packet_idx_by_addr: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::with_capacity(sent.len());
+    for (addr, val) in sent {
+        let idx = packets.len();
+        packets.push(osc_float(&addr, val));
+        packet_idx_by_addr.insert(addr, idx);
     }
 
     pending.retain(|p| {
         if !osc.sends(p.address) {
             return false;
         }
-        if phase_cfg.quantize_triggers && !phase_cfg.immediate_triggers {
+        if is_quantized_trigger(p.address)
+            && phase_cfg.quantize_triggers
+            && !phase_cfg.immediate_triggers
+        {
             let q = quantize_phase(p.phase, phase_cfg.phase_grid);
             let cur = quantize_phase(snapshot.beat_phase, phase_cfg.phase_grid);
             if (q - cur).abs() > phase_cfg.phase_grid * 0.51 {
                 return true;
             }
         }
-        // Не дублировать адрес, если канал этого тика уже несёт 1.
-        if already.get(p.address).copied().unwrap_or(0.0) > 0.5 {
+        if !is_trigger_address(p.address) {
             return false;
         }
-        if is_trigger_address(p.address) {
+        if let Some(&idx) = packet_idx_by_addr.get(p.address) {
+            if let Some(OscPacket::Message(m)) = packets.get_mut(idx) {
+                if let Some(OscType::Float(v)) = m.args.first_mut() {
+                    if *v <= 0.5 {
+                        *v = 1.0;
+                    }
+                }
+            }
+        } else {
+            let idx = packets.len();
             packets.push(osc_float(p.address, 1.0));
+            packet_idx_by_addr.insert(p.address.to_string(), idx);
         }
         false
     });
@@ -183,6 +224,7 @@ fn run(shared: Arc<Shared>) {
     let mut sender: Option<OscSender> = None;
     let mut last_key = String::new();
     let mut pending_triggers: Vec<TriggerPulse> = Vec::new();
+    let mut last_immediate_frame_id: Option<u64> = None;
     let mut jitter_ema = 0.0f32;
     let mut stale_dropped = 0usize;
     let bundle_seq = AtomicU64::new(0);
@@ -227,9 +269,15 @@ fn run(shared: Arc<Shared>) {
                 shared.metrics.set_osc_send_latency(send_latency_ms);
 
                 pending_triggers.extend(shared.trigger_queue.drain());
-                if osc.phase.immediate_triggers {
-                    pending_triggers.extend(snapshot.pulses.iter().cloned());
-                }
+                pending_triggers.extend(
+                    take_immediate_pulses(
+                        &snapshot,
+                        osc.phase.immediate_triggers,
+                        &mut last_immediate_frame_id,
+                    )
+                    .iter()
+                    .cloned(),
+                );
                 let dropped = prune_stale_triggers(&mut pending_triggers, snapshot.frame_id);
                 if dropped > 0 {
                     stale_dropped += dropped;
@@ -287,6 +335,7 @@ fn run(shared: Arc<Shared>) {
         } else {
             sender = None;
             pending_triggers.clear();
+            last_immediate_frame_id = None;
             let _ = shared.trigger_queue.drain();
         }
 
@@ -368,21 +417,100 @@ mod tests {
         }
     }
 
+    fn find_float_msgs<'a>(packets: &'a [OscPacket], addr: &str) -> Vec<f32> {
+        packets
+            .iter()
+            .filter_map(|p| match p {
+                OscPacket::Message(m) if m.addr == addr => match m.args.first() {
+                    Some(OscType::Float(v)) => Some(*v),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect()
+    }
+
     #[test]
-    fn pulse_waits_until_its_slice_of_the_bar_comes_round() {
+    fn quantized_pulse_waits_until_its_slice_of_the_bar_comes_round() {
         let cfg = Config::default();
         let snap = snapshot_with(0.0, 10);
-        let mut pending = vec![pulse("kick", 0.75, 10)];
+        let mut pending = vec![pulse("trigger4k", 0.75, 10)];
 
         let packets = build_bundle_packets(&snap, &mut pending, &cfg.osc, 1, 0.0);
         // Фаза ещё не подошла: импульс остался в очереди и не отправлен.
         assert_eq!(pending.len(), 1);
-        assert!(!packets.iter().any(|p| matches!(p, OscPacket::Message(m) if m.addr == "/kick")));
+        assert!(find_float_msgs(&packets, "/trigger4k").is_empty());
 
         let snap = snapshot_with(0.75, 11);
         let packets = build_bundle_packets(&snap, &mut pending, &cfg.osc, 2, 0.0);
         assert!(pending.is_empty());
-        assert!(packets.iter().any(|p| matches!(p, OscPacket::Message(m) if m.addr == "/kick")));
+        assert_eq!(find_float_msgs(&packets, "/trigger4k"), vec![1.0]);
+    }
+
+    #[test]
+    fn kick_snare_rythm_send_immediately_regardless_of_beat_phase() {
+        let cfg = Config::default();
+        assert!(cfg.osc.phase.quantize_triggers);
+        assert!(!cfg.osc.phase.immediate_triggers);
+
+        let snap = snapshot_with(0.0, 10);
+        let mut pending = vec![
+            pulse("kick", 0.75, 10),
+            pulse("snare", 0.5, 10),
+            pulse("rythm", 0.25, 10),
+        ];
+
+        let packets = build_bundle_packets(&snap, &mut pending, &cfg.osc, 1, 0.0);
+        assert!(pending.is_empty());
+        assert_eq!(find_float_msgs(&packets, "/kick"), vec![1.0]);
+        assert_eq!(find_float_msgs(&packets, "/snare"), vec![1.0]);
+        assert_eq!(find_float_msgs(&packets, "/rythm"), vec![1.0]);
+    }
+
+    #[test]
+    fn bundle_updates_existing_channel_in_place_without_duplicates() {
+        let cfg = Config::default();
+        let mut snap = snapshot_with(0.75, 11);
+        snap.channels.push(OscChannel { address: "trigger4k".into(), value: 0.0 });
+        snap.channels.push(OscChannel { address: "kick".into(), value: 0.0 });
+
+        let mut pending = vec![
+            pulse("trigger4k", 0.75, 10),
+            pulse("trigger4k", 0.75, 11),
+            pulse("kick", 0.75, 10),
+        ];
+
+        let packets = build_bundle_packets(&snap, &mut pending, &cfg.osc, 1, 0.0);
+        assert!(pending.is_empty());
+        assert_eq!(find_float_msgs(&packets, "/trigger4k"), vec![1.0]);
+        assert_eq!(find_float_msgs(&packets, "/kick"), vec![1.0]);
+    }
+
+    #[test]
+    fn immediate_triggers_do_not_repeat_same_frame_id() {
+        let mut snap = snapshot_with(0.25, 42);
+        snap.pulses.push(pulse("kick", 0.25, 42));
+        let mut last_id = None;
+
+        // Первый тик OSC на frame_id=42 — забираем импульс.
+        let first = take_immediate_pulses(&snap, true, &mut last_id);
+        assert_eq!(first.len(), 1);
+        assert_eq!(last_id, Some(42));
+
+        // Повторный тик OSC при неизменном frame_id=42 (osc_rate > compute_rate) — пусто.
+        let second = take_immediate_pulses(&snap, true, &mut last_id);
+        assert!(second.is_empty());
+
+        // Новый кадр frame_id=43 — снова отдаём.
+        snap.frame_id = 43;
+        let third = take_immediate_pulses(&snap, true, &mut last_id);
+        assert_eq!(third.len(), 1);
+        assert_eq!(last_id, Some(43));
+
+        // Выключение immediate_triggers сбрасывает маркер, повторное включение на том же кадре сработает.
+        assert!(take_immediate_pulses(&snap, false, &mut last_id).is_empty());
+        assert_eq!(last_id, None);
+        assert_eq!(take_immediate_pulses(&snap, true, &mut last_id).len(), 1);
     }
 
     #[test]
@@ -394,6 +522,6 @@ mod tests {
 
         let packets = build_bundle_packets(&snap, &mut pending, &cfg.osc, 1, 0.0);
         assert!(pending.is_empty());
-        assert!(!packets.iter().any(|p| matches!(p, OscPacket::Message(m) if m.addr == "/kick")));
+        assert!(find_float_msgs(&packets, "/kick").is_empty());
     }
 }
