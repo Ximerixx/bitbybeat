@@ -4,7 +4,7 @@ use crate::audio;
 use crate::config::{OscTransport, Source};
 use crate::diag::{self, format_time, LogLevel};
 use crate::osc_map::OSC_CHANNEL_LIST;
-use crate::preset::{autosave_path, AudioInputKey, UndoStack};
+use crate::preset::{autosave_path, list_preset_files, AudioInputKey, UndoStack};
 use crate::probe::{self, ProbeHistory, ProbeId, ProbeUi};
 use crate::shared::{Metrics, Shared};
 use eframe::egui;
@@ -31,20 +31,21 @@ pub struct App {
     preset_path: String,
     host_edit: String,
     status: String,
-    sig_win: [bool; 3],
+    sig_win: [bool; 2],
     show_console: bool,
+    console_cache: Vec<diag::LogEntry>,
+    console_cache_at: Option<Instant>,
     log_debug: bool,
     log_info: bool,
     log_warning: bool,
     log_error: bool,
+    log_target_filter: String,
     osc_error_dialog: Option<String>,
     close_dialog: Option<CloseDialog>,
     /// Разрешить закрыть окно даже с несохранённым пресетом.
     allow_exit_dirty: bool,
     autosave_timer: Instant,
     display_metrics: Metrics,
-    spectrum_plot: Vec<[f64; 2]>,
-    spectrum_plot_frame: u64,
     show_osc_channels: bool,
     show_poster: bool,
     probe: Option<ProbeId>,
@@ -71,19 +72,20 @@ impl App {
             preset_path: "preset.ron".into(),
             host_edit,
             status: String::new(),
-            sig_win: [false; 3],
+            sig_win: [false; 2],
             show_console: false,
+            console_cache: Vec::new(),
+            console_cache_at: None,
             log_debug: false,
             log_info: true,
             log_warning: true,
             log_error: true,
+            log_target_filter: String::new(),
             osc_error_dialog: None,
             close_dialog: None,
             allow_exit_dirty: false,
             autosave_timer: Instant::now(),
             display_metrics: Metrics::default(),
-            spectrum_plot: Vec::new(),
-            spectrum_plot_frame: 0,
             show_osc_channels: false,
             show_poster: false,
             probe: None,
@@ -240,7 +242,7 @@ fn band_gain_ui(ui: &mut egui::Ui, manual: &mut f32, live: f32, adaptive_on: boo
             );
         } else {
             ui.add(egui::Slider::new(manual, 0.0..=10.0).text("крутизна после порога"))
-                .on_hover_text("после вычитания порога: больше - полоса громче в OSC и легче срабатывает детектор");
+                .on_hover_text("множитель после вычитания порога: влияет только на уровень полосы в OSC и лампах (на детекторы не влияет)");
         }
     });
 }
@@ -252,38 +254,40 @@ fn latency_budget_ui(
     osc_jitter_ms: f32,
     osc_send_latency_ms: f32,
 ) {
-    ui.label(format!(
-        "latency: ring {:.0}%  compute {:.1}ms  OSC jitter {:.1}ms  send lag {:.1}ms",
-        ring * 100.0,
-        compute_ms,
-        osc_jitter_ms,
-        osc_send_latency_ms,
-    ));
-    ui.horizontal(|ui| {
-        let ring_c = if ring > 0.7 {
-            egui::Color32::RED
-        } else if ring > 0.4 {
-            egui::Color32::YELLOW
-        } else {
-            egui::Color32::GREEN
-        };
-        ui.colored_label(ring_c, "* ring");
-        let cmp_c = if compute_ms > 12.0 {
-            egui::Color32::RED
-        } else if compute_ms > 8.0 {
-            egui::Color32::YELLOW
-        } else {
-            egui::Color32::GREEN
-        };
-        ui.colored_label(cmp_c, "* compute");
-        let jit_c = if osc_jitter_ms > 3.0 {
-            egui::Color32::RED
-        } else if osc_jitter_ms > 1.0 {
-            egui::Color32::YELLOW
-        } else {
-            egui::Color32::GREEN
-        };
-        ui.colored_label(jit_c, "* osc");
+    ui.vertical(|ui| {
+        ui.label(format!(
+            "latency: ring {:.0}%  compute {:.1}ms  OSC jitter {:.1}ms  send lag {:.1}ms",
+            ring * 100.0,
+            compute_ms,
+            osc_jitter_ms,
+            osc_send_latency_ms,
+        ));
+        ui.horizontal(|ui| {
+            let ring_c = if ring > 0.7 {
+                egui::Color32::RED
+            } else if ring > 0.4 {
+                egui::Color32::YELLOW
+            } else {
+                egui::Color32::GREEN
+            };
+            ui.colored_label(ring_c, "* ring");
+            let cmp_c = if compute_ms > 12.0 {
+                egui::Color32::RED
+            } else if compute_ms > 8.0 {
+                egui::Color32::YELLOW
+            } else {
+                egui::Color32::GREEN
+            };
+            ui.colored_label(cmp_c, "* compute");
+            let jit_c = if osc_jitter_ms > 3.0 {
+                egui::Color32::RED
+            } else if osc_jitter_ms > 1.0 {
+                egui::Color32::YELLOW
+            } else {
+                egui::Color32::GREEN
+            };
+            ui.colored_label(jit_c, "* osc");
+        });
     });
 }
 
@@ -305,8 +309,73 @@ fn restart_button(ui: &mut egui::Ui, pending: bool) -> egui::Response {
     })
 }
 
+fn refresh_console_cache(app: &mut App, force: bool) {
+    // TODO(integrator): переключить кеш консоли на logs.version() из diag.rs.
+    let stale = app
+        .console_cache_at
+        .is_none_or(|t| t.elapsed().as_secs_f32() >= 0.2);
+    if force || stale {
+        app.console_cache = app.shared.logs.snapshot();
+        app.console_cache_at = Some(Instant::now());
+    }
+}
+
+fn log_entry_matches(
+    e: &diag::LogEntry,
+    debug: bool,
+    info: bool,
+    warning: bool,
+    error: bool,
+    target_filter: &str,
+) -> bool {
+    let pass = match e.level {
+        LogLevel::Debug => debug,
+        LogLevel::Info => info,
+        LogLevel::Warning => warning,
+        LogLevel::Error => error,
+    };
+    if !pass {
+        return false;
+    }
+    let q = target_filter.trim();
+    if q.is_empty() {
+        return true;
+    }
+    e.target.to_ascii_lowercase().contains(&q.to_ascii_lowercase())
+}
+
+fn format_filtered_logs(
+    entries: &[diag::LogEntry],
+    debug: bool,
+    info: bool,
+    warning: bool,
+    error: bool,
+    target_filter: &str,
+) -> String {
+    let mut out = String::new();
+    for e in entries {
+        if !log_entry_matches(e, debug, info, warning, error, target_filter) {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(&format!(
+            "{} {} [{}] {}",
+            format_time(e.at),
+            e.level.label(),
+            e.target,
+            e.message
+        ));
+    }
+    out
+}
+
 fn console_window(app: &mut App, ctx: &egui::Context) {
+    refresh_console_cache(app, false);
     let mut open = app.show_console;
+    let mut do_clear = false;
+    let mut do_copy = false;
     egui::Window::new("Консоль")
         .open(&mut open)
         .default_size([720.0, 400.0])
@@ -314,30 +383,38 @@ fn console_window(app: &mut App, ctx: &egui::Context) {
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label("Фильтр:");
-                if ui.checkbox(&mut app.log_debug, "debug").changed() {}
-                if ui.checkbox(&mut app.log_info, "info").changed() {}
-                if ui.checkbox(&mut app.log_warning, "warning").changed() {}
-                if ui.checkbox(&mut app.log_error, "error").changed() {}
+                ui.checkbox(&mut app.log_debug, "debug");
+                ui.checkbox(&mut app.log_info, "info");
+                ui.checkbox(&mut app.log_warning, "warning");
+                ui.checkbox(&mut app.log_error, "error");
+                ui.add(
+                    egui::TextEdit::singleline(&mut app.log_target_filter)
+                        .hint_text("target (osc/audio/...)")
+                        .desired_width(130.0),
+                );
+                if ui.button("копировать").clicked() {
+                    do_copy = true;
+                }
                 if ui.button("очистить").clicked() {
-                    app.shared.logs.clear();
-                    diag::info("app", "консоль очищена");
+                    do_clear = true;
                 }
             });
             ui.separator();
             egui::ScrollArea::vertical().stick_to_bottom(true).show(ui, |ui| {
-                for e in app.shared.logs.snapshot() {
-                    let pass = match e.level {
-                        LogLevel::Debug => app.log_debug,
-                        LogLevel::Info => app.log_info,
-                        LogLevel::Warning => app.log_warning,
-                        LogLevel::Error => app.log_error,
-                    };
-                    if !pass {
+                for e in &app.console_cache {
+                    if !log_entry_matches(
+                        e,
+                        app.log_debug,
+                        app.log_info,
+                        app.log_warning,
+                        app.log_error,
+                        &app.log_target_filter,
+                    ) {
                         continue;
                     }
                     ui.horizontal(|ui| {
                         ui.monospace(format_time(e.at));
-                    let (r, g, b) = e.level.color_rgb();
+                        let (r, g, b) = e.level.color_rgb();
                         ui.colored_label(egui::Color32::from_rgb(r, g, b), e.level.label());
                         ui.label(format!("[{}]", e.target));
                         ui.label(&e.message);
@@ -346,6 +423,22 @@ fn console_window(app: &mut App, ctx: &egui::Context) {
             });
         });
     app.show_console = open;
+    if do_copy {
+        let text = format_filtered_logs(
+            &app.console_cache,
+            app.log_debug,
+            app.log_info,
+            app.log_warning,
+            app.log_error,
+            &app.log_target_filter,
+        );
+        ctx.copy_text(text);
+    }
+    if do_clear {
+        app.shared.logs.clear();
+        diag::info("app", "консоль очищена");
+        refresh_console_cache(app, true);
+    }
 }
 
 fn osc_channels_window(app: &mut App, ctx: &egui::Context) {
@@ -489,67 +582,63 @@ impl eframe::App for App {
         }
 
         shared.metrics.copy_latest(&mut self.display_metrics);
-        if self.display_metrics.compute_frame_id != self.spectrum_plot_frame {
-            self.spectrum_plot = spectrum_plot_points(
-                &self.display_metrics.spectrum,
-                self.display_metrics.spectrum_len,
-            );
-            self.spectrum_plot_frame = self.display_metrics.compute_frame_id;
-        }
         let m = self.display_metrics.clone();
         self.probe_hist.push(&self.display_metrics);
         let mut probe_hit: Option<ProbeId> = None;
         let preset_dirty = self.preset_dirty();
 
         egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                if ui.button("Консоль").clicked() {
-                    self.show_console = true;
-                }
-                if ui.button("OSC каналы").clicked() {
-                    self.show_osc_channels = true;
-                }
-                if ui.button("Схема").clicked() {
-                    self.show_poster = true;
-                }
-                ui.separator();
-                if ui.add_enabled(self.undo.can_undo(), egui::Button::new("undo")).clicked() {
-                    if let Some(prev) = self.undo.undo(&self.cfg_edit) {
-                        self.cfg_edit = prev;
-                        self.sync_host_edit();
-                        self.commit_config_only();
+            egui::ScrollArea::horizontal().show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if ui.button("Консоль").clicked() {
+                        self.show_console = true;
+                        refresh_console_cache(self, true);
                     }
-                }
-                if ui.add_enabled(self.undo.can_redo(), egui::Button::new("redo")).clicked() {
-                    if let Some(next) = self.undo.redo(&self.cfg_edit) {
-                        self.cfg_edit = next;
-                        self.sync_host_edit();
-                        self.commit_config_only();
+                    if ui.button("OSC каналы").clicked() {
+                        self.show_osc_channels = true;
                     }
-                }
-                ui.separator();
-                if preset_dirty {
-                    ui.colored_label(
-                        egui::Color32::from_rgb(255, 200, 80),
-                        "* пресет изменён (не сохранён)",
+                    if ui.button("Схема").clicked() {
+                        self.show_poster = true;
+                    }
+                    ui.separator();
+                    if ui.add_enabled(self.undo.can_undo(), egui::Button::new("undo")).clicked() {
+                        if let Some(prev) = self.undo.undo(&self.cfg_edit) {
+                            self.cfg_edit = prev;
+                            self.sync_host_edit();
+                            self.commit_config_only();
+                        }
+                    }
+                    if ui.add_enabled(self.undo.can_redo(), egui::Button::new("redo")).clicked() {
+                        if let Some(next) = self.undo.redo(&self.cfg_edit) {
+                            self.cfg_edit = next;
+                            self.sync_host_edit();
+                            self.commit_config_only();
+                        }
+                    }
+                    ui.separator();
+                    if preset_dirty {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(255, 200, 80),
+                            "* пресет изменён (не сохранён)",
+                        );
+                    }
+                    ui.separator();
+                    latency_budget_ui(
+                        ui,
+                        m.ringbuf_fill,
+                        m.compute_dt_ms,
+                        m.osc_jitter_ms,
+                        m.osc_send_latency_ms,
                     );
-                }
-                ui.separator();
-                latency_budget_ui(
-                    ui,
-                    m.ringbuf_fill,
-                    m.compute_dt_ms,
-                    m.osc_jitter_ms,
-                    m.osc_send_latency_ms,
-                );
-                ui.separator();
-                ui.label(format!(
-                    "frame {}  bundleSeq {}  phase {:.2}  OSC ok/err {}/{}",
-                    m.compute_frame_id, m.osc_bundle_seq, m.beat_phase, m.osc_send_ok, m.osc_send_err
-                ));
-                if let Some(e) = &m.osc_last_error {
-                    ui.colored_label(egui::Color32::RED, format!("OSC: {e}"));
-                }
+                    ui.separator();
+                    ui.label(format!(
+                        "frame {}  bundleSeq {}  phase {:.2}  OSC ok/err {}/{}",
+                        m.compute_frame_id, m.osc_bundle_seq, m.beat_phase, m.osc_send_ok, m.osc_send_err
+                    ));
+                    if let Some(e) = &m.osc_last_error {
+                        ui.colored_label(egui::Color32::RED, format!("OSC: {e}"));
+                    }
+                });
             });
         });
 
@@ -562,312 +651,359 @@ impl eframe::App for App {
 
         // ─── Левая панель: вход + пресеты ───
         egui::SidePanel::left("left").resizable(true).default_width(320.0).show(ctx, |ui| {
-            ui.heading("Вход / Источник");
-            let mut do_restart = false;
-            let mut open_osc_channels = false;
-            let audio_pending = self.audio_pending();
-            {
-            let cfg = &mut self.cfg_edit;
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                ui.heading("Вход / Источник");
+                let mut do_restart = false;
+                let mut open_osc_channels = false;
+                let audio_pending = self.audio_pending();
+                {
+                let cfg = &mut self.cfg_edit;
 
-            egui::ComboBox::from_label("source")
-                .selected_text(match cfg.input.source { Source::Device => "Устройство", Source::File => "Файл (опц.)" })
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut cfg.input.source, Source::Device, "Устройство");
-                    ui.selectable_value(&mut cfg.input.source, Source::File, "Файл (опц.)");
-                });
-
-            let pm = ui.checkbox(&mut cfg.input.prefer_monitor, "предпочитать системный звук")
-                .on_hover_text("автоматически выбрать то, что играет в колонках: monitor-источник (Linux) или loopback вывода (Windows)");
-            if pm.changed() && cfg.input.prefer_monitor {
-                if let Some(mon) = self.pulse_sources.iter().find(|s| s.is_monitor) {
-                    cfg.input.pulse_source = Some(mon.name.clone());
-                } else if audio::loopback_supported() {
-                    cfg.input.pulse_source = None;
-                    cfg.input.device = Some(audio::LOOPBACK_PREFIX.to_string());
-                }
-            }
-
-            // PulseAudio-источники есть только там, где запущен Pulse/PipeWire. Но если пресет
-            // принёс pulse_source с другой машины, комбо нужно показать всё равно — иначе выбор
-            // устройства заблокирован, а снять блокировку нечем.
-            if !self.pulse_sources.is_empty() || cfg.input.pulse_source.is_some() {
-                let cur_pulse = match &cfg.input.pulse_source {
-                    Some(n) => self.pulse_sources.iter().find(|s| &s.name == n)
-                        .map(|s| s.label().to_string()).unwrap_or_else(|| n.clone()),
-                    None => "- нет (устройство) -".into(),
-                };
-                egui::ComboBox::from_label("pulse source (monitor)")
-                    .selected_text(cur_pulse)
-                    .width(280.0)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut cfg.input.pulse_source, None, "- нет (устройство) -");
-                        for s in &self.pulse_sources {
-                            let tag = if s.is_monitor { format!("[mon] {}", s.label()) } else { s.label().to_string() };
-                            ui.selectable_value(&mut cfg.input.pulse_source, Some(s.name.clone()), tag);
-                        }
-                    })
-                    .response
-                    .on_hover_text("захват системного звука: выберите [mon] monitor вашего выхода (через parec, без паник cpal)");
-            }
-
-            let cur = match &cfg.input.device {
-                Some(n) if audio::is_loopback_name(n) => {
-                    let base = audio::display_device_name(n);
-                    if base.is_empty() {
-                        "[loopback] вывод по умолчанию".to_string()
-                    } else {
-                        format!("[loopback] {base}")
-                    }
-                }
-                Some(n) => n.clone(),
-                None => "- default -".into(),
-            };
-            ui.add_enabled_ui(cfg.input.pulse_source.is_none(), |ui| {
-                egui::ComboBox::from_label("устройство")
-                    .selected_text(cur)
-                    .width(280.0)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut cfg.input.device, None, "- default -");
-                        if audio::loopback_supported() {
-                            ui.selectable_value(
-                                &mut cfg.input.device,
-                                Some(audio::LOOPBACK_PREFIX.to_string()),
-                                "[loopback] вывод по умолчанию",
-                            );
-                        }
-                        for d in &self.devices {
-                            let base = format!("{} [{}ch]", audio::display_device_name(&d.name), d.channels);
-                            let tag = if d.is_loopback {
-                                format!("[loopback] {base}")
-                            } else if audio::is_monitor(&d.name) {
-                                format!("[mon] {base}")
-                            } else {
-                                base
-                            };
-                            ui.selectable_value(&mut cfg.input.device, Some(d.name.clone()), tag);
-                        }
-                    })
-                    .response
-                    .on_hover_text("[loopback] — то, что играет в колонках (системный вывод)");
-            });
-
-            // Выбор каналов для многоканальных устройств (микшер/интерфейс).
-            if cfg.input.pulse_source.is_none() {
-                let nch = match &cfg.input.device {
-                    Some(name) => self.devices.iter().find(|d| &d.name == name).map(|d| d.channels).unwrap_or(0),
-                    None => 0,
-                };
-                if nch > 1 {
-                    ui.label(format!("каналы устройства: {nch} - выбери нужные (1-2)"));
-                    egui::ScrollArea::horizontal().max_height(64.0).show(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            for i in 0..nch as usize {
-                                let mut on = cfg.input.channels_pick.contains(&i);
-                                if ui.toggle_value(&mut on, format!("{i}"))
-                                    .on_hover_text(format!("канал {i}"))
-                                    .changed()
-                                {
-                                    if on { cfg.input.channels_pick.push(i); }
-                                    else { cfg.input.channels_pick.retain(|&x| x != i); }
-                                    cfg.input.channels_pick.sort_unstable();
-                                }
-                            }
-                        });
-                    });
-                    ui.weak("пусто = моно-даунмикс всех; выбранные усредняются в моно");
-                }
-            }
-            ui.horizontal(|ui| {
-                if ui.button("обновить списки").clicked() {
-                    self.devices = audio::list_input_devices();
-                    self.pulse_sources = audio::list_pulse_sources();
-                    if cfg.input.prefer_monitor && cfg.input.pulse_source.is_none() {
-                        if let Some(mon) = self.pulse_sources.iter().find(|s| s.is_monitor) {
-                            cfg.input.pulse_source = Some(mon.name.clone());
-                        }
-                    }
-                }
-                if restart_button(ui, audio_pending).clicked() {
-                    do_restart = true;
-                }
-            });
-
-            ui.separator();
-            ui.heading("Пре-обработка");
-            ui.weak("Цепочка: устройство -> моно -> (компрессор) -> входной гейн -> полосы / спектр / адаптив.");
-            ui.checkbox(&mut cfg.compressor.enabled, "компрессор на входе")
-                .on_hover_text("сжимает громкость всего сигнала до фильтров полос; выкл - сырой звук в анализ");
-            if cfg.compressor.enabled {
-                let c = &mut cfg.compressor.cfg;
-                ui.add(egui::Slider::new(&mut c.threshold_db, -60.0..=0.0).text("порог, дБ"))
-                    .on_hover_text("тише порога не трогаем; громче - сжимаем");
-                ui.add(egui::Slider::new(&mut c.ratio, 0.05..=4.0).text("ratio"))
-                    .on_hover_text(
-                        "как в дампе audiodyna, не классический 4:1.\n\
-                         1 = почти не трогает. Больше 1 - давит пики.\n\
-                         Меньше 1 - пики раздувает (формула 1/ratio - 1).",
-                    );
-                if c.ratio < 1.0 {
+                if cfg.input.source == Source::File {
                     ui.colored_label(
                         egui::Color32::from_rgb(255, 160, 60),
-                        format!("ratio {:.2} < 1: пики громче, не тише", c.ratio),
+                        "в пресете выбран Source::File (не поддерживается) — переключи на Устройство",
                     );
                 }
-                ui.add(egui::Slider::new(&mut c.makeup_db, -12.0..=24.0).text("компенсация, дБ"))
-                    .on_hover_text("громкость после сжатия, чтобы уровень не просел");
-            }
-            let _ = probe::mapper_ui(
-                ui,
-                "Гейн входа (до DSP)",
-                "после компрессора, до полос/спектра/адаптива. Те же до + / x / после +. Дефолт x1, сигнал не трогает.",
-                &mut cfg.input_gain,
-                ProbeId::InputGain,
-                &mut probe_hit,
-            );
-            ui.checkbox(&mut cfg.dsp_rmspower, "считать /dsprms")
-                .on_hover_text("отдельный канал OSC: RMS всего кадра после компрессора и входного гейна. На полосы и детекторы не влияет");
-            let _ = probe::mapper_ui(
-                ui,
-                "Громкость для /dsprms",
-                "вход: RMS всего кадра -> этот маппер -> OSC /dsprms. Полосы, kick/snare и адаптив сюда не смотрят.",
-                &mut cfg.dsp_gain,
-                ProbeId::DspRms,
-                &mut probe_hit,
-            );
+                egui::ComboBox::from_label("source")
+                    .selected_text(match cfg.input.source {
+                        Source::Device => "Устройство",
+                        Source::File => "Файл (не подд.)",
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut cfg.input.source, Source::Device, "Устройство");
+                    });
 
-            ui.separator();
-            let _ = probe::spectral_ui(ui, cfg, &m, &mut probe_hit);
-
-            ui.separator();
-            ui.heading("OSC");
-            ui.checkbox(&mut cfg.osc.enabled, "включён");
-            ui.horizontal(|ui| {
-                ui.label("транспорт");
-                if ui.selectable_label(cfg.osc.transport == OscTransport::Udp, "UDP").clicked() {
-                    cfg.osc.transport = OscTransport::Udp;
-                }
-                if ui.selectable_label(cfg.osc.transport == OscTransport::Tcp, "TCP").clicked() {
-                    cfg.osc.transport = OscTransport::Tcp;
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.label("host");
-                let r = ui.text_edit_singleline(&mut self.host_edit);
-                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if r.lost_focus() || enter {
-                    let next = self.host_edit.trim();
-                    if !next.is_empty() && next != cfg.osc.host {
-                        cfg.osc.host = next.to_string();
+                let prev_device = cfg.input.device.clone();
+                let pm = ui.checkbox(&mut cfg.input.prefer_monitor, "предпочитать системный звук")
+                    .on_hover_text("автоматически выбрать то, что играет в колонках: monitor-источник (Linux) или loopback вывода (Windows)");
+                if pm.changed() && cfg.input.prefer_monitor {
+                    if let Some(mon) = self.pulse_sources.iter().find(|s| s.is_monitor) {
+                        cfg.input.pulse_source = Some(mon.name.clone());
+                    } else if audio::loopback_supported() {
+                        cfg.input.pulse_source = None;
+                        cfg.input.device = Some(audio::LOOPBACK_PREFIX.to_string());
                     }
-                    self.host_edit.clone_from(&cfg.osc.host);
                 }
-            });
-            ui.add(egui::DragValue::new(&mut cfg.osc.port).prefix("port "));
-            ui.checkbox(&mut cfg.osc.bundle, "bundle");
-            ui.checkbox(&mut cfg.osc.bundle_meta, "meta: bundleSeq / bundleTime / bundleFrame")
-                .on_hover_text("счётчик и таймстамп в каждом bundle - приёмник выбирает новее по bundleSeq");
-            ui.checkbox(&mut cfg.osc.clip_levels_at_zero, "low/mid/high >= 0 на OSC")
-                .on_hover_text("при отправке: отрицательные low/mid/high обрезаются до 0; внутри приложения значения без изменений");
-            if ui.button("какие каналы слать...").clicked() {
-                open_osc_channels = true;
-            }
-            ui.collapsing("фаза / синхронизация", |ui| {
-                let p = &mut cfg.osc.phase;
-                ui.checkbox(&mut p.sync_timeline, "общая временная шкала (anti-drift)")
-                    .on_hover_text("compute и OSC якорят sleep к одному origin");
-                ui.checkbox(&mut p.quantize_triggers, "квантовать триггеры к фазе")
-                    .on_hover_text(
-                        "Импульсы (kick/snare/trigger*) шлются на ближайшей отметке сетки фазы,\n\
-                         а не в момент детекта. Снижает разброс относительно такта,\n\
-                         но добавляет задержку до 1 шага сетки. Выкл - минимальная задержка, больше джиттер.",
-                    );
-                ui.add(egui::Slider::new(&mut p.phase_grid, 0.0625..=1.0).text("сетка фазы"));
-                ui.checkbox(&mut p.immediate_triggers, "немедленные импульсы (без очереди)");
-            });
 
-            }
-            if open_osc_channels {
-                self.show_osc_channels = true;
-            }
-            if do_restart {
-                self.apply_audio_restart();
-            }
-
-            ui.separator();
-            ui.horizontal(|ui| {
-                ui.text_edit_singleline(&mut self.preset_path);
-            });
-            ui.horizontal(|ui| {
-                if ui.button("сохранить пресет").clicked() {
-                    self.status = self.save_preset_file();
+                // PulseAudio-источники есть только там, где запущен Pulse/PipeWire. Но если пресет
+                // принёс pulse_source с другой машины, комбо нужно показать всё равно — иначе выбор
+                // устройства заблокирован, а снять блокировку нечем.
+                if !self.pulse_sources.is_empty() || cfg.input.pulse_source.is_some() {
+                    let cur_pulse = match &cfg.input.pulse_source {
+                        Some(n) => self.pulse_sources.iter().find(|s| &s.name == n)
+                            .map(|s| s.label().to_string()).unwrap_or_else(|| n.clone()),
+                        None => "- нет (устройство) -".into(),
+                    };
+                    egui::ComboBox::from_label("pulse source (monitor)")
+                        .selected_text(cur_pulse)
+                        .width(280.0)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut cfg.input.pulse_source, None, "- нет (устройство) -");
+                            for s in &self.pulse_sources {
+                                let tag = if s.is_monitor { format!("[mon] {}", s.label()) } else { s.label().to_string() };
+                                ui.selectable_value(&mut cfg.input.pulse_source, Some(s.name.clone()), tag);
+                            }
+                        })
+                        .response
+                        .on_hover_text("захват системного звука: выберите [mon] monitor вашего выхода (через parec, без паник cpal)");
                 }
-                if ui.button("загрузить").clicked() {
-                    match crate::config::Config::load_ron(&self.preset_path) {
-                        Ok(new) => {
-                            self.cfg_edit = new;
-                            self.mark_saved_baseline();
-                            self.undo.clear();
-                            self.sync_host_edit();
-                            self.status = "загружено".into();
-                            self.apply_audio_restart();
+
+                let cur = match &cfg.input.device {
+                    Some(n) if audio::is_loopback_name(n) => {
+                        let base = audio::display_device_name(n);
+                        if base.is_empty() {
+                            "[loopback] вывод по умолчанию".to_string()
+                        } else {
+                            format!("[loopback] {base}")
                         }
-                        Err(e) => self.status = format!("ошибка: {e}"),
+                    }
+                    Some(n) => n.clone(),
+                    None => "- default -".into(),
+                };
+                ui.add_enabled_ui(cfg.input.pulse_source.is_none(), |ui| {
+                    egui::ComboBox::from_label("устройство")
+                        .selected_text(cur)
+                        .width(280.0)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut cfg.input.device, None, "- default -");
+                            if audio::loopback_supported() {
+                                ui.selectable_value(
+                                    &mut cfg.input.device,
+                                    Some(audio::LOOPBACK_PREFIX.to_string()),
+                                    "[loopback] вывод по умолчанию",
+                                );
+                            }
+                            for d in &self.devices {
+                                let base = format!("{} [{}ch]", audio::display_device_name(&d.name), d.channels);
+                                let tag = if d.is_loopback {
+                                    format!("[loopback] {base}")
+                                } else if audio::is_monitor(&d.name) {
+                                    format!("[mon] {base}")
+                                } else {
+                                    base
+                                };
+                                ui.selectable_value(&mut cfg.input.device, Some(d.name.clone()), tag);
+                            }
+                        })
+                        .response
+                        .on_hover_text("[loopback] — то, что играет в колонках (системный вывод)");
+                });
+                if cfg.input.device != prev_device {
+                    cfg.input.channels_pick.clear();
+                }
+
+                // Выбор каналов для многоканальных устройств (микшер/интерфейс, в т.ч. при device: None).
+                if cfg.input.pulse_source.is_none() {
+                    let nch = device_channels_for_pick(
+                        cfg.input.device.as_deref(),
+                        &m.device_name,
+                        &self.devices,
+                    );
+                    if nch > 1 {
+                        ui.label(format!("каналы устройства: {nch} - выбери нужные (1-2)"));
+                        egui::ScrollArea::horizontal().max_height(64.0).show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                for i in 0..nch as usize {
+                                    let mut on = cfg.input.channels_pick.contains(&i);
+                                    if ui.toggle_value(&mut on, format!("{i}"))
+                                        .on_hover_text(format!("канал {i}"))
+                                        .changed()
+                                    {
+                                        if on { cfg.input.channels_pick.push(i); }
+                                        else { cfg.input.channels_pick.retain(|&x| x != i); }
+                                        cfg.input.channels_pick.sort_unstable();
+                                    }
+                                }
+                            });
+                        });
+                        ui.weak("пусто = моно-даунмикс всех; выбранные усредняются в моно");
                     }
                 }
-            });
-            if preset_dirty {
-                ui.colored_label(
-                    egui::Color32::from_rgb(255, 200, 80),
-                    "не сохранено в файл пресета (autosave - запасная копия, при старте не грузится)",
+                ui.horizontal(|ui| {
+                    if ui.button("обновить списки").clicked() {
+                        self.devices = audio::list_input_devices();
+                        self.pulse_sources = audio::list_pulse_sources();
+                        if cfg.input.prefer_monitor && cfg.input.pulse_source.is_none() {
+                            if let Some(mon) = self.pulse_sources.iter().find(|s| s.is_monitor) {
+                                cfg.input.pulse_source = Some(mon.name.clone());
+                            }
+                        }
+                    }
+                    if restart_button(ui, audio_pending).clicked() {
+                        do_restart = true;
+                    }
+                });
+
+                ui.separator();
+                ui.heading("Пре-обработка");
+                ui.weak("Цепочка: устройство -> моно -> (компрессор) -> входной гейн -> полосы / спектр / адаптив.");
+                ui.checkbox(&mut cfg.compressor.enabled, "компрессор на входе")
+                    .on_hover_text("сжимает громкость всего сигнала до фильтров полос; выкл - сырой звук в анализ");
+                if cfg.compressor.enabled {
+                    let c = &mut cfg.compressor.cfg;
+                    ui.add(egui::Slider::new(&mut c.threshold_db, -60.0..=0.0).text("порог, дБ"))
+                        .on_hover_text("тише порога не трогаем; громче - сжимаем");
+                    ui.add(egui::Slider::new(&mut c.ratio, 0.05..=4.0).text("ratio"))
+                        .on_hover_text(
+                            "как в дампе audiodyna, не классический 4:1.\n\
+                             1 = почти не трогает. Больше 1 - давит пики.\n\
+                             Меньше 1 - пики раздувает (формула 1/ratio - 1).",
+                        );
+                    if c.ratio < 1.0 {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(255, 160, 60),
+                            format!("ratio {:.2} < 1: пики громче, не тише", c.ratio),
+                        );
+                    }
+                    ui.add(egui::Slider::new(&mut c.makeup_db, -12.0..=24.0).text("компенсация, дБ"))
+                        .on_hover_text("громкость после сжатия, чтобы уровень не просел");
+                }
+                let _ = probe::mapper_ui(
+                    ui,
+                    "Гейн входа (до DSP)",
+                    "после компрессора, до полос/спектра/адаптива. Те же до + / x / после +. Дефолт x1, сигнал не трогает.",
+                    &mut cfg.input_gain,
+                    ProbeId::InputGain,
+                    &mut probe_hit,
                 );
-                ui.weak(format!("копия: {}", autosave_path(&self.preset_path).display()));
-            }
-            ui.label(&self.status);
+                ui.checkbox(&mut cfg.dsp_rmspower, "считать /dsprms")
+                    .on_hover_text("отдельный канал OSC: RMS всего кадра после компрессора и входного гейна. На полосы и детекторы не влияет");
+                let _ = probe::mapper_ui(
+                    ui,
+                    "Громкость для /dsprms",
+                    "вход: RMS всего кадра -> этот маппер -> OSC /dsprms. Полосы, kick/snare и адаптив сюда не смотрят.",
+                    &mut cfg.dsp_gain,
+                    ProbeId::DspRms,
+                    &mut probe_hit,
+                );
+
+                ui.separator();
+                let _ = probe::spectral_ui(ui, cfg, &m, &mut probe_hit);
+
+                ui.separator();
+                ui.heading("OSC");
+                ui.checkbox(&mut cfg.osc.enabled, "включён");
+                ui.horizontal(|ui| {
+                    ui.label("транспорт");
+                    if ui.selectable_label(cfg.osc.transport == OscTransport::Udp, "UDP").clicked() {
+                        cfg.osc.transport = OscTransport::Udp;
+                    }
+                    if ui.selectable_label(cfg.osc.transport == OscTransport::Tcp, "TCP").clicked() {
+                        cfg.osc.transport = OscTransport::Tcp;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("host");
+                    let r = ui.text_edit_singleline(&mut self.host_edit);
+                    let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if r.lost_focus() || enter {
+                        let next = self.host_edit.trim();
+                        if !next.is_empty() && next != cfg.osc.host {
+                            cfg.osc.host = next.to_string();
+                        }
+                        self.host_edit.clone_from(&cfg.osc.host);
+                    }
+                });
+                ui.add(egui::DragValue::new(&mut cfg.osc.port).range(1..=65535).prefix("port "));
+                ui.checkbox(&mut cfg.osc.bundle, "bundle");
+                ui.checkbox(&mut cfg.osc.bundle_meta, "meta: bundleSeq / bundleTime / bundleFrame")
+                    .on_hover_text("счётчик и таймстамп в каждом bundle - приёмник выбирает новее по bundleSeq");
+                ui.checkbox(&mut cfg.osc.clip_levels_at_zero, "low/mid/high >= 0 на OSC")
+                    .on_hover_text("при отправке: отрицательные low/mid/high обрезаются до 0; внутри приложения значения без изменений");
+                if ui.button("какие каналы слать...").clicked() {
+                    open_osc_channels = true;
+                }
+                ui.collapsing("фаза / синхронизация", |ui| {
+                    let p = &mut cfg.osc.phase;
+                    ui.checkbox(&mut p.sync_timeline, "общая временная шкала (anti-drift)")
+                        .on_hover_text("compute и OSC якорят sleep к одному origin");
+                    ui.checkbox(&mut p.quantize_triggers, "квантовать триггеры к фазе")
+                        .on_hover_text(
+                            "Импульсы долей (trigger4k..16s) шлются на ближайшей отметке сетки фазы,\n\
+                             а не в момент детекта (/kick, /snare, /rythm уходят сразу). Снижает разброс относительно такта,\n\
+                             но добавляет задержку до 1 шага сетки. Выкл - минимальная задержка, больше джиттер.",
+                        );
+                    ui.add(egui::Slider::new(&mut p.phase_grid, 0.0625..=1.0).text("сетка фазы"));
+                    ui.checkbox(&mut p.immediate_triggers, "немедленные импульсы (без очереди)");
+                });
+
+                }
+                if open_osc_channels {
+                    self.show_osc_channels = true;
+                }
+                if do_restart {
+                    self.apply_audio_restart();
+                }
+
+                ui.separator();
+                ui.heading("Пресеты");
+                egui::ComboBox::from_label("файл")
+                    .selected_text(self.preset_path.as_str())
+                    .width(220.0)
+                    .show_ui(ui, |ui| {
+                        for p in list_preset_files() {
+                            ui.selectable_value(&mut self.preset_path, p.clone(), p);
+                        }
+                    });
+                ui.horizontal(|ui| {
+                    ui.text_edit_singleline(&mut self.preset_path);
+                });
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("сохранить пресет").clicked() {
+                        self.status = self.save_preset_file();
+                    }
+                    if ui.button("загрузить").clicked() {
+                        match crate::config::Config::load_ron(&self.preset_path) {
+                            Ok(new) => {
+                                self.cfg_edit = new;
+                                self.mark_saved_baseline();
+                                self.undo.clear();
+                                self.sync_host_edit();
+                                self.status = "загружено".into();
+                                self.apply_audio_restart();
+                            }
+                            Err(e) => self.status = format!("ошибка: {e}"),
+                        }
+                    }
+                    if ui.button("сброс (дефолт)").clicked() {
+                        self.cfg_edit = crate::config::Config::default();
+                        self.undo.clear();
+                        self.sync_host_edit();
+                        self.status = "сброшено к дефолту".into();
+                        self.apply_audio_restart();
+                    }
+                    let auto_p = autosave_path(&self.preset_path);
+                    if auto_p.is_file() && ui.button("восстановить autosave").clicked() {
+                        match crate::config::Config::load_ron(auto_p.to_string_lossy().as_ref()) {
+                            Ok(new) => {
+                                self.cfg_edit = new;
+                                self.undo.clear();
+                                self.sync_host_edit();
+                                self.status = format!("восстановлен {}", auto_p.display());
+                                self.apply_audio_restart();
+                            }
+                            Err(e) => self.status = format!("ошибка autosave: {e}"),
+                        }
+                    }
+                });
+                if preset_dirty {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(255, 200, 80),
+                        "не сохранено в файл пресета (autosave - запасная копия, при старте не грузится)",
+                    );
+                    ui.weak(format!("копия: {}", autosave_path(&self.preset_path).display()));
+                }
+                ui.label(&self.status);
+            });
         });
 
         // ─── Правая панель: метры/спектр ───
         egui::SidePanel::right("right").resizable(true).default_width(340.0).show(ctx, |ui| {
-            ui.heading("Метры");
-            ui.label(format!("устройство: {}", m.device_name));
-            ui.label(format!("sr: {:.0} Гц   OSC-каналов: {}", m.sample_rate, m.osc_channels));
-            ui.label(format!("beat phase: {:.3}", m.beat_phase));
-            if m.kick_bar_pos > 0 || m.snare_bar_pos > 0 {
-                ui.label(format!(
-                    "такт: kick {}/4  snare {}/4",
-                    m.kick_bar_pos, m.snare_bar_pos
-                ));
-            }
-            if let Some(e) = &m.error { ui.colored_label(egui::Color32::RED, e); }
-            if let Some(e) = &m.osc_last_error { ui.colored_label(egui::Color32::RED, format!("OSC: {e}")); }
-            meter(ui, "input rms", m.input_rms, 1.0);
-            ui.separator();
-            meter(ui, "low",  m.band_levels[0], 2.0);
-            meter(ui, "mid",  m.band_levels[1], 2.0);
-            meter(ui, "high", m.band_levels[2], 2.0);
-            ui.weak("OSC /low /mid /high (после gain, add, сглаживания)");
-            ui.separator();
-            ui.weak("вход детекторов: с этим сравнивается порог. kick=low*pregain, snare=high*pregain, rythm=flux 0..1");
-            meter_detect(ui, "kick in", m.detect[0], m.detect_thr[0], 1.0);
-            meter_detect(ui, "snare in", m.detect[1], m.detect_thr[1], 2.0);
-            meter_detect(ui, "rythm in", m.detect[2], m.detect_thr[2], 1.0);
-            ui.separator();
-            ui.label(format!("kick  gate {:.0} trig {:.0}", m.kick.0, m.kick.1));
-            ui.label(format!("snare gate {:.0} trig {:.0}", m.snare.0, m.snare.1));
-            ui.label(format!("rythm trig {:.0}  flux {:.4}", m.rythm.1, m.flux));
-            ui.separator();
-            meter(ui, "centroid", m.centroid, 1.0);
-            meter(ui, "fms", m.fms, 1.0);
-            meter(ui, "sms", m.sms, 1.0);
-            ui.separator();
-            ui.label("спектр");
-            if m.spectrum_len > 0 {
-                let pts = PlotPoints::new(self.spectrum_plot.clone());
-                Plot::new("spec").height(120.0).show(ui, |p| p.line(Line::new(pts)));
-            }
-            ui.separator();
-            ui.label(format!("control: L{:.2} M{:.2} H{:.2}", m.control.low_gain, m.control.mid_gain, m.control.high_gain));
-            ui.label(format!("thr: kick {:.3} snare {:.3} rythm {:.3}", m.control.kick_thresh, m.control.snare_thresh, m.control.rythm_thresh));
-            ui.label(format!("lag: {:.4}", m.control.lag_value));
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                ui.heading("Метры");
+                ui.label(format!("устройство: {}", m.device_name));
+                ui.label(format!("sr: {:.0} Гц   OSC-каналов: {}", m.sample_rate, m.osc_channels));
+                ui.label(format!("beat phase: {:.3}", m.beat_phase));
+                if m.kick_bar_pos > 0 || m.snare_bar_pos > 0 {
+                    ui.label(format!(
+                        "такт: kick {}/4  snare {}/4",
+                        m.kick_bar_pos, m.snare_bar_pos
+                    ));
+                }
+                if let Some(e) = &m.error { ui.colored_label(egui::Color32::RED, e); }
+                if let Some(e) = &m.osc_last_error { ui.colored_label(egui::Color32::RED, format!("OSC: {e}")); }
+                meter(ui, "input rms", m.input_rms, 1.0);
+                ui.separator();
+                meter(ui, "low",  m.band_levels[0], 2.0);
+                meter(ui, "mid",  m.band_levels[1], 2.0);
+                meter(ui, "high", m.band_levels[2], 2.0);
+                ui.weak("OSC /low /mid /high (после gain, add, сглаживания)");
+                ui.separator();
+                ui.weak("вход детекторов: с этим сравнивается порог. kick=low*pregain, snare=high*pregain, rythm=flux 0..1");
+                meter_detect(ui, "kick in", m.detect[0], m.detect_thr[0], 1.0);
+                meter_detect(ui, "snare in", m.detect[1], m.detect_thr[1], 2.0);
+                meter_detect(ui, "rythm in", m.detect[2], m.detect_thr[2], 1.0);
+                ui.separator();
+                ui.label(format!("kick  gate {:.0} trig {:.0}", m.kick.0, m.kick.1));
+                ui.label(format!("snare gate {:.0} trig {:.0}", m.snare.0, m.snare.1));
+                ui.label(format!("rythm trig {:.0}  flux {:.4}", m.rythm.1, m.flux));
+                ui.separator();
+                meter(ui, "centroid", m.centroid, 1.0);
+                meter(ui, "fms", m.fms, 1.0);
+                meter(ui, "sms", m.sms, 1.0);
+                ui.separator();
+                ui.label("спектр");
+                if m.spectrum_len > 0 {
+                    let bins = m.spectrum_len.min(crate::shared::SPECTRUM_DRAW_BINS);
+                    let pts = PlotPoints::from_ys_f32(&m.spectrum[..bins]);
+                    Plot::new("spec").height(120.0).show(ui, |p| p.line(Line::new(pts)));
+                }
+                ui.separator();
+                ui.label(format!("control: L{:.2} M{:.2} H{:.2}", m.control.low_gain, m.control.mid_gain, m.control.high_gain));
+                ui.label(format!("thr: kick {:.3} snare {:.3}", m.control.kick_thresh, m.control.snare_thresh));
+                ui.label(format!("lag: {:.4}", m.control.lag_value));
+            });
         });
 
         // ─── Верхняя панель: большие лампы сигналов ───
@@ -915,11 +1051,11 @@ impl eframe::App for App {
                                     ui.strong(&b.name);
                                     probe::lupa_button(ui, ProbeId::Band(i as u8), &mut probe_hit);
                                 });
-                                ui.add(egui::DragValue::new(&mut b.cutoff_hz).speed(1.0).suffix(" Hz"))
+                                ui.add(egui::DragValue::new(&mut b.cutoff_hz).range(20.0..=20000.0).speed(1.0).suffix(" Hz"))
                                     .on_hover_text("частота среза фильтра этой полосы");
-                                ui.add(egui::DragValue::new(&mut b.rolloff_db_oct).speed(0.5).prefix("спад "))
+                                ui.add(egui::DragValue::new(&mut b.rolloff_db_oct).range(6.0..=48.0).speed(0.5).prefix("спад "))
                                     .on_hover_text("крутизна фильтра, дБ/октава: круче - меньше соседних частот");
-                                ui.add(egui::DragValue::new(&mut b.resonance).speed(0.01).prefix("Q "))
+                                ui.add(egui::DragValue::new(&mut b.resonance).range(0.1..=20.0).speed(0.01).prefix("Q "))
                                     .on_hover_text("горбик на частоте среза");
                                 ui.add(egui::Slider::new(&mut b.pregain, 0.0..=8.0).text("до порога x"))
                                     .on_hover_text("умножает RMS полосы до вычитания порога. Mid/high обычно выше, чтобы слабый RMS дотягивал");
@@ -953,13 +1089,13 @@ impl eframe::App for App {
                     ui.horizontal(|ui| {
                         ui.checkbox(&mut d.active, "").on_hover_text("выкл - нет импульсов в OSC");
                         ui.strong(&d.name);
-                        ui.add_enabled(manual, egui::DragValue::new(&mut d.threshold).speed(0.01).prefix("порог "))
+                        ui.add_enabled(manual, egui::DragValue::new(&mut d.threshold).range(0.0..=100.0).speed(0.01).prefix("порог "))
                             .on_hover_text(if idx == 2 {
-                                "порог по flux (0..1). Kick/snare при адаптиве задаются кривой ниже"
+                                "порог по flux (0..1)"
                             } else {
                                 "когда RMS полосы выше - gate. При адаптиве крутилка серая, порог считает кривая"
                             });
-                        ui.add(egui::DragValue::new(&mut d.retrigger_s).speed(0.005).prefix("пауза "))
+                        ui.add(egui::DragValue::new(&mut d.retrigger_s).range(0.0..=5.0).speed(0.005).prefix("пауза "))
                             .on_hover_text("после импульса столько секунд новый удар игнорируется. 0 - можно дребезжать");
                     });
                     ui.horizontal(|ui| {
@@ -967,14 +1103,14 @@ impl eframe::App for App {
                             .on_hover_text("gate гаснет не на том же пороге, а ниже на d - меньше дрожи на границе");
                         ui.add_enabled(
                             d.hysteresis_enabled,
-                            egui::DragValue::new(&mut d.hysteresis).speed(0.005).prefix("d "),
+                            egui::DragValue::new(&mut d.hysteresis).range(0.0..=1.0).speed(0.005).prefix("d "),
                         )
                         .on_hover_text("gate выключается при уровне < порог - d");
                         ui.checkbox(&mut d.trigger_hold_enabled, "удержать 1")
                             .on_hover_text("OSC-триггер остаётся 1 после удара, не один кадр");
                         ui.add_enabled(
                             d.trigger_hold_enabled,
-                            egui::DragValue::new(&mut d.trigger_hold_s).speed(0.005).prefix("сек "),
+                            egui::DragValue::new(&mut d.trigger_hold_s).range(0.0..=5.0).speed(0.005).prefix("сек "),
                         )
                         .on_hover_text("гасить в 0, если столько секунд не было нового удара");
                     });
@@ -986,8 +1122,6 @@ impl eframe::App for App {
                 let c = &mut self.cfg_edit.control;
                 ui.checkbox(&mut c.enabled, "включён")
                     .on_hover_text("подменяет gain полос и пороги kick/snare. Выкл - всё с крутилок полос/детекторов");
-                ui.checkbox(&mut c.control_rms, "брать RMS входа")
-                    .on_hover_text("вход этой ветки: RMS кадра. Выкл - модуль того же числа (почти то же)");
                 let _ = probe::mapper_ui(
                     ui,
                     "Масштаб громкости зала",
@@ -1024,14 +1158,12 @@ impl eframe::App for App {
                         .on_hover_text("вместо основного gain high взять запасной набор крутилок");
                     let _ = probe::mapper_ui(ui, "-> gain high (запасной)", "тот же вход (инерция), другой масштаб для high", &mut c.high_gain_alt, ProbeId::GainHigh, &mut probe_hit);
                 });
-                ui.collapsing("пороги kick / snare / rythm", |ui| {
+                ui.collapsing("пороги kick / snare", |ui| {
                     ui.weak("После инерции: линейный маппер даёт x, кривая сжимает его в порог детектора. Голубая точка - x, жёлтая - порог. ПКМ - лупа по времени.");
                     let _ = probe::mapper_ui(ui, "к порогу kick", "вход: инерция -> x для кривой kick", &mut c.kick_map, ProbeId::KickMap, &mut probe_hit);
                     let _ = probe::sigmoid_ui(ui, "кривая порога kick", &mut c.kick_sigmoid, m.control.kick_x, ProbeId::KickSig, &mut probe_hit, &mut self.sig_win[0]);
                     let _ = probe::mapper_ui(ui, "к порогу snare", "вход: инерция -> x для кривой snare", &mut c.snare_map, ProbeId::SnareMap, &mut probe_hit);
                     let _ = probe::sigmoid_ui(ui, "кривая порога snare", &mut c.snare_sigmoid, m.control.snare_x, ProbeId::SnareSig, &mut probe_hit, &mut self.sig_win[1]);
-                    let _ = probe::mapper_ui(ui, "к порогу rythm", "вход: инерция -> x для кривой rythm (в эталоне часто выкл.)", &mut c.rythm_map, ProbeId::RythmMap, &mut probe_hit);
-                    let _ = probe::sigmoid_ui(ui, "кривая порога rythm", &mut c.rythm_sigmoid, m.control.rythm_x, ProbeId::RythmSig, &mut probe_hit, &mut self.sig_win[2]);
                 });
             });
         });
@@ -1043,10 +1175,6 @@ impl eframe::App for App {
         {
             let ctrl = &mut self.cfg_edit.control;
             let _ = probe::sigmoid_window(ctx, "кривая порога snare", &mut self.sig_win[1], &mut ctrl.snare_sigmoid, m.control.snare_x);
-        }
-        {
-            let ctrl = &mut self.cfg_edit.control;
-            let _ = probe::sigmoid_window(ctx, "кривая порога rythm", &mut self.sig_win[2], &mut ctrl.rythm_sigmoid, m.control.rythm_x);
         }
 
         if let Some(id) = probe_hit {
@@ -1102,10 +1230,20 @@ fn band_live_gain(live_gains: &[f32; 3], idx: usize) -> f32 {
     live_gains.get(idx).copied().unwrap_or(1.0)
 }
 
-fn spectrum_plot_points(spectrum: &[f32; crate::shared::SPECTRUM_DRAW_BINS], len: usize) -> Vec<[f64; 2]> {
-    (0..len.min(crate::shared::SPECTRUM_DRAW_BINS))
-        .map(|i| [i as f64, spectrum[i] as f64])
-        .collect()
+fn device_channels_for_pick(
+    device_cfg: Option<&str>,
+    active_device_name: &str,
+    devices: &[audio::DeviceInfo],
+) -> u16 {
+    let lookup = device_cfg.unwrap_or(active_device_name);
+    if lookup.is_empty() || lookup == "-" {
+        return 0;
+    }
+    devices
+        .iter()
+        .find(|d| d.name == lookup)
+        .map(|d| d.channels)
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -1153,5 +1291,39 @@ mod tests {
         // Зажим частоты в 5..=240 Гц.
         assert!((repaint_period_s(Some(true), Some(false), 1.0) - 1.0 / 5.0).abs() < 1e-6);
         assert!((repaint_period_s(Some(true), Some(false), 500.0) - 1.0 / 240.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn device_channels_lookup_handles_explicit_and_default_devices() {
+        let devs = vec![
+            audio::DeviceInfo { name: "Mic".into(), channels: 2, is_loopback: false },
+            audio::DeviceInfo { name: "Mixer 18ch".into(), channels: 18, is_loopback: false },
+        ];
+        // Явный выбор устройства.
+        assert_eq!(device_channels_for_pick(Some("Mixer 18ch"), "Mic", &devs), 18);
+        // device: None — смотрим по m.device_name.
+        assert_eq!(device_channels_for_pick(None, "Mixer 18ch", &devs), 18);
+        assert_eq!(device_channels_for_pick(None, "Mic", &devs), 2);
+        // Неизвестное или пустое устройство.
+        assert_eq!(device_channels_for_pick(None, "-", &devs), 0);
+        assert_eq!(device_channels_for_pick(None, "", &devs), 0);
+        assert_eq!(device_channels_for_pick(Some("Missing"), "Mic", &devs), 0);
+    }
+
+    #[test]
+    fn console_filter_matches_levels_and_target_case_insensitively() {
+        let e = diag::LogEntry {
+            at: std::time::SystemTime::UNIX_EPOCH,
+            level: LogLevel::Warning,
+            target: "audio".into(),
+            message: "xrun".into(),
+        };
+        assert!(log_entry_matches(&e, false, false, true, false, ""));
+        assert!(log_entry_matches(&e, false, false, true, false, "AUD"));
+        assert!(!log_entry_matches(&e, true, true, false, true, "audio"));
+        assert!(!log_entry_matches(&e, false, false, true, false, "osc"));
+
+        let text = format_filtered_logs(&[e], false, false, true, false, "aud");
+        assert!(text.contains("WARN [audio] xrun"));
     }
 }
