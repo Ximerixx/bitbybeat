@@ -85,7 +85,7 @@ pub fn find_best_excerpt_start(mono: &[f32], sr: u32, dur_s: f32) -> f32 {
         .collect();
     let global_p80 = percentile(&sec_rms, 0.80).max(1e-4);
 
-    let win = (dur_s.round() as usize).clamp(10, n_secs);
+    let win = (dur_s.round() as usize).clamp(10.min(n_secs.max(1)), n_secs.max(1));
     let mut best_start = 0usize;
     let mut best_score = -1.0f32;
 

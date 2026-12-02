@@ -533,7 +533,8 @@ pub fn calibrate_from_recording(
         let p10 = percentile(&brms_vals, 0.10);
         let p95 = percentile(&brms_vals, 0.95);
         b.add = 0.0;
-        b.threshold = (nb * 1.4).max(p10 * 0.55).clamp(0.01, p95 * 0.6);
+        let thr_max = (p95 * 0.6).max(0.02);
+        b.threshold = (nb * 1.4).max(p10 * 0.55).clamp(0.01, thr_max);
         let span = (p95 - b.threshold).max(0.05);
         b.gain = (0.90 / span).clamp(0.4, 8.0);
     }
@@ -639,7 +640,11 @@ pub fn calibrate_from_recording(
             .map(|f| f.band_raw_rms[band_idx] * pregain)
             .collect();
         let v_max = percentile(&body_vals, 0.99).max(0.15);
-        let floor_thr = (noise_floor * 1.8).max(0.04);
+        // На шумном микрофоне (гул вентилятора/комнаты) noise_floor * 1.8 может превысить v_max —
+        // ограничиваем пол сверху, чтобы оптимизатор не падал в clamp и мог поймать реальные пики.
+        let floor_thr = (noise_floor * 1.8).clamp(0.04, (v_max * 0.70).max(0.05));
+        let lo_cap = (v_max * 0.95).max(floor_thr + 0.02);
+        let hi_cap = (v_max * 0.98).max(lo_cap + 0.01);
 
         let retrig_grid = [min_retrig, (min_retrig + 0.035).min(0.22), (min_retrig + 0.075).min(0.28)];
         let hyst_grid: &[(bool, f32)] = if force_hyst {
@@ -708,8 +713,8 @@ pub fn calibrate_from_recording(
                 (step, step),
                 (-step, -step),
             ] {
-                let t_lo = (best_t_lo + d_lo).clamp(floor_thr, v_max * 0.95);
-                let t_hi = (best_t_hi + d_hi).clamp(t_lo, v_max * 0.98);
+                let t_lo = (best_t_lo + d_lo).clamp(floor_thr, lo_cap);
+                let t_hi = (best_t_hi + d_hi).clamp(t_lo, hi_cap);
                 let (map, sig) = fit_sigmoid_for_two_points(l_quiet, t_lo, l_loud, t_hi);
                 for (dst, &l) in thrs_buf.iter_mut().zip(&lag_trace) {
                     *dst = sig.eval(map.apply(l));
@@ -929,5 +934,29 @@ mod tests {
             res.before.snare.f_beta,
             res.after.snare.f_beta
         );
+    }
+
+    #[test]
+    fn calibrates_without_panicking_under_extreme_low_frequency_noise() {
+        let (clean, manifest) = generate_quick_check(PreambleStyle::FullTech);
+        let sr = CALIB_SAMPLE_RATE;
+        let mut recorded = clean.clone();
+        // Подмешиваем сильный гул 60 Гц прямо в участок тишины (имитация вентилятора/удара по столу у микрофона ноута)
+        let s0 = (0.85 * sr as f32) as usize;
+        let s1 = (1.70 * sr as f32) as usize;
+        for (i, slot) in recorded[s0..s1].iter_mut().enumerate() {
+            let t = i as f32 / sr as f32;
+            *slot += (2.0 * std::f32::consts::PI * 60.0 * t).sin() * 0.45;
+        }
+        let res = calibrate_from_recording(
+            &recorded,
+            sr,
+            &Config::default(),
+            CalibMode::AcousticMic,
+            Some(&manifest),
+            std::path::Path::new("calib_tracks"),
+        )
+        .expect("must not panic even when noise_floor exceeds body v_max");
+        assert!(res.calibrated_config.input_gain.gain.is_finite());
     }
 }

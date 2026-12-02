@@ -625,9 +625,28 @@ impl LiveCalibHandle {
         let cx = Arc::clone(&cancel);
 
         let handle = std::thread::spawn(move || {
-            if let Err(e) = run_live_calibration(shared, req, Arc::clone(&st), cx) {
-                if let Ok(mut g) = st.lock() {
-                    *g = LiveCalibStatus::Failed(e.to_string());
+            let guarded = std::panic::AssertUnwindSafe(|| {
+                run_live_calibration(shared, req, Arc::clone(&st), cx)
+            });
+            match std::panic::catch_unwind(guarded) {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    if let Ok(mut g) = st.lock() {
+                        *g = LiveCalibStatus::Failed(e.to_string());
+                    }
+                }
+                Err(payload) => {
+                    let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                        (*s).to_string()
+                    } else if let Some(s) = payload.downcast_ref::<String>() {
+                        s.clone()
+                    } else {
+                        "внутренняя ошибка потока калибровки".into()
+                    };
+                    crate::diag::error("calib", format!("паника калибратора: {msg}"));
+                    if let Ok(mut g) = st.lock() {
+                        *g = LiveCalibStatus::Failed(format!("внутренняя ошибка: {msg}"));
+                    }
                 }
             }
         });
