@@ -48,6 +48,7 @@ pub struct App {
     display_metrics: Metrics,
     show_osc_channels: bool,
     show_poster: bool,
+    calib_ui: crate::calib::ui::CalibUiState,
     probe: Option<ProbeId>,
     probe_hist: ProbeHistory,
 }
@@ -87,6 +88,7 @@ impl App {
             display_metrics: Metrics::default(),
             show_osc_channels: false,
             show_poster: false,
+            calib_ui: crate::calib::ui::CalibUiState::default(),
             probe: None,
             probe_hist: ProbeHistory::new(),
         }
@@ -596,6 +598,10 @@ impl eframe::App for App {
                     if ui.button("Схема").clicked() {
                         self.show_poster = true;
                     }
+                    if ui.button("Калибровка").clicked() {
+                        self.calib_ui.refresh_lists();
+                        self.calib_ui.open = true;
+                    }
                     ui.separator();
                     if ui.add_enabled(self.undo.can_undo(), egui::Button::new("undo")).clicked() {
                         if let Some(prev) = self.undo.undo(&self.cfg_edit) {
@@ -643,6 +649,39 @@ impl eframe::App for App {
         }
         if self.show_osc_channels {
             osc_channels_window(self, ctx);
+        }
+        match crate::calib::ui::calib_window(&mut self.calib_ui, ctx, &shared, &self.cfg_edit) {
+            crate::calib::ui::CalibUiAction::None => {}
+            crate::calib::ui::CalibUiAction::ApplyConfig {
+                config,
+                restart_audio,
+            } => {
+                let prev = self.cfg_edit.clone();
+                self.cfg_edit = config;
+                self.undo.record_change(prev, &self.cfg_edit);
+                self.sync_host_edit();
+                if restart_audio {
+                    self.apply_audio_restart();
+                } else {
+                    self.commit_config_only();
+                }
+                self.status = "применён откалиброванный пресет".into();
+            }
+            crate::calib::ui::CalibUiAction::ApplyAndSave {
+                config,
+                path,
+                restart_audio,
+            } => {
+                let prev = self.cfg_edit.clone();
+                self.cfg_edit = config;
+                self.undo.record_change(prev, &self.cfg_edit);
+                self.sync_host_edit();
+                self.preset_path = path;
+                if restart_audio {
+                    self.apply_audio_restart();
+                }
+                self.status = self.save_preset_file();
+            }
         }
 
         // ─── Левая панель: вход + пресеты ───
