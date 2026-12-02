@@ -16,6 +16,9 @@ use std::time::Instant;
 
 const FFT_SIZE: usize = 1024;
 const RING_CAP: usize = 48000 * 2;
+const HOP_SIZE: usize = 256;
+const MAX_ACCUM_SAMPLES: usize = 8192;
+const MAX_HOPS_PER_TICK: usize = 8;
 
 pub fn spawn(shared: Arc<Shared>) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
@@ -77,6 +80,461 @@ fn warn_incomplete_config(cfg: &crate::config::Config) {
     }
 }
 
+/// Долить сэмплы в накопитель, обрезав самые старые при переполнении `> MAX_ACCUM_SAMPLES`,
+/// и вернуть число готовых полных хопов на этот тик (`<= MAX_HOPS_PER_TICK`).
+fn prepare_hops(accum: &mut Vec<f32>, incoming: &[f32]) -> usize {
+    accum.extend_from_slice(incoming);
+    if accum.len() > MAX_ACCUM_SAMPLES {
+        let drop_n = accum.len() - MAX_ACCUM_SAMPLES;
+        accum.drain(..drop_n);
+    }
+    (accum.len() / HOP_SIZE).min(MAX_HOPS_PER_TICK)
+}
+
+/// Защёлка мгновенных триггерных импульсов по всем хопам одного тика.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct TriggerLatch {
+    kick: f32,
+    snare: f32,
+    rythm: f32,
+    k4: f32,
+    k8: f32,
+    k16: f32,
+    s4: f32,
+    s8: f32,
+    s16: f32,
+}
+
+impl TriggerLatch {
+    fn record_hop(
+        &mut self,
+        kick_trig: f32,
+        snare_trig: f32,
+        rythm_trig: f32,
+        k_counts: (f32, f32, f32),
+        s_counts: (f32, f32, f32),
+    ) {
+        self.kick = self.kick.max(kick_trig);
+        self.snare = self.snare.max(snare_trig);
+        self.rythm = self.rythm.max(rythm_trig);
+        self.k4 = self.k4.max(k_counts.0);
+        self.k8 = self.k8.max(k_counts.1);
+        self.k16 = self.k16.max(k_counts.2);
+        self.s4 = self.s4.max(s_counts.0);
+        self.s8 = self.s8.max(s_counts.1);
+        self.s16 = self.s16.max(s_counts.2);
+    }
+}
+
+#[derive(Clone, Default)]
+struct HeldTickState {
+    raw_input_rms: f32,
+    input_rms: f32,
+    brms: [f32; 3],
+    levels: [f32; 3],
+    ctl: crate::control::ControlOut,
+    kick_gate: f32,
+    kick_trig: f32,
+    snare_gate: f32,
+    snare_trig: f32,
+    rythm_gate: f32,
+    rythm_trig: f32,
+    centroid: f32,
+    fms: f32,
+    sms: f32,
+    flux_norm: f32,
+    beat_phase: f32,
+    kick_bar_pos: u32,
+    snare_bar_pos: u32,
+}
+
+struct TickOutput {
+    raw_input_rms: f32,
+    input_rms: f32,
+    brms: [f32; 3],
+    levels: [f32; 3],
+    ctl: crate::control::ControlOut,
+    kick: (f32, f32),
+    snare: (f32, f32),
+    rythm: (f32, f32),
+    kick_env: f32,
+    snare_env: f32,
+    rythm_env: f32,
+    centroid: f32,
+    fms: f32,
+    sms: f32,
+    flux: f32,
+    flux_norm: f32,
+    detect_thr: [f32; 3],
+    triggers_kick: (f32, f32, f32),
+    triggers_snare: (f32, f32, f32),
+    beat_phase: f32,
+    kick_bar_pos: u32,
+    snare_bar_pos: u32,
+    dsp_rms: f32,
+}
+
+struct DspPipeline {
+    band_bank: BandBank,
+    kick_det: BeatDetector,
+    snare_det: BeatDetector,
+    rythm_det: BeatDetector,
+    kick_counts: CounterBank,
+    snare_counts: CounterBank,
+    controller: Controller,
+    spectrum: Spectrum,
+    fms_smooth: crate::dsp::SmoothFilter,
+    sms_smooth: crate::dsp::SmoothFilter,
+    accum: Vec<f32>,
+    flux_peak: f32,
+    kick_env: f32,
+    snare_env: f32,
+    rythm_env: f32,
+    held: HeldTickState,
+}
+
+impl DspPipeline {
+    fn new(bands: &[crate::config::BandCfg], sample_rate: f32) -> Self {
+        Self {
+            band_bank: BandBank::new(bands, sample_rate),
+            kick_det: BeatDetector::default(),
+            snare_det: BeatDetector::default(),
+            rythm_det: BeatDetector::default(),
+            kick_counts: CounterBank::default(),
+            snare_counts: CounterBank::default(),
+            controller: Controller::default(),
+            spectrum: Spectrum::new(FFT_SIZE),
+            fms_smooth: crate::dsp::SmoothFilter::default(),
+            sms_smooth: crate::dsp::SmoothFilter::default(),
+            accum: Vec::with_capacity(MAX_ACCUM_SAMPLES),
+            flux_peak: 1e-6,
+            kick_env: 0.0,
+            snare_env: 0.0,
+            rythm_env: 0.0,
+            held: HeldTickState::default(),
+        }
+    }
+
+    fn reset_on_audio_restart(&mut self, bands: &[crate::config::BandCfg], sample_rate: f32) {
+        self.band_bank.redesign(bands, sample_rate);
+        self.kick_det = BeatDetector::default();
+        self.snare_det = BeatDetector::default();
+        self.rythm_det = BeatDetector::default();
+        self.kick_counts = CounterBank::default();
+        self.snare_counts = CounterBank::default();
+        self.accum.clear();
+        self.kick_env = 0.0;
+        self.snare_env = 0.0;
+        self.rythm_env = 0.0;
+        self.held = HeldTickState::default();
+    }
+
+    fn step_tick(
+        &mut self,
+        cfg: &crate::config::Config,
+        incoming: &[f32],
+        has_audio: bool,
+        sample_rate: f32,
+        dt: f32,
+    ) -> TickOutput {
+        let mut kd = detector_or_disabled(&cfg.detectors, 0, "kick");
+        let mut sd = detector_or_disabled(&cfg.detectors, 1, "snare");
+        let rd = detector_or_disabled(&cfg.detectors, 2, "rythm");
+
+        if !has_audio {
+            self.accum.clear();
+            let ctl = self.controller.step(0.0, &cfg.control, dt);
+            let adaptive_gains = [ctl.low_gain, ctl.mid_gain, ctl.high_gain];
+            let (brms, levels) = self.band_bank.process_frame(
+                &[],
+                &cfg.bands,
+                adaptive_gains,
+                cfg.control.enabled,
+                dt,
+            );
+            let centroid = cfg.spectral.centroid(self.spectrum.centroid_bins);
+            let e = self.spectrum.energy;
+            let fms_e = self
+                .fms_smooth
+                .process(e, cfg.spectral.fms_smooth_s.max(0.0), dt);
+            let sms_e = self
+                .sms_smooth
+                .process(e, cfg.spectral.sms_smooth_s.max(0.0), dt);
+            let fms = cfg.spectral.fms(fms_e);
+            let sms = cfg.spectral.sms(sms_e);
+
+            if cfg.control.enabled {
+                kd.threshold = ctl.kick_thresh;
+                sd.threshold = ctl.snare_thresh;
+            }
+
+            let peak_decay = (-dt / 3.0).exp();
+            self.flux_peak = (self.flux_peak * peak_decay)
+                .max(self.spectrum.flux)
+                .max(1e-6);
+            let flux_norm = (self.spectrum.flux / self.flux_peak).clamp(0.0, 1.0);
+
+            let kick = self.kick_det.process(brms[0], &kd, dt);
+            let snare = self.snare_det.process(brms[2], &sd, dt);
+            let rythm = self.rythm_det.process(flux_norm, &rd, dt);
+
+            let env_decay = (-dt / 0.12).exp();
+            self.kick_env = (self.kick_env * env_decay).max(kick.1);
+            self.snare_env = (self.snare_env * env_decay).max(snare.0.max(snare.1));
+            self.rythm_env = (self.rythm_env * env_decay).max(rythm.1);
+
+            let triggers_kick = self.kick_counts.process(kick.1);
+            let triggers_snare = self.snare_counts.process(snare.1);
+            let beat_phase = self.kick_counts.c4.phase();
+            let dsp_rms = if cfg.dsp_rmspower {
+                cfg.dsp_gain.apply(0.0)
+            } else {
+                0.0
+            };
+
+            self.held = HeldTickState {
+                raw_input_rms: 0.0,
+                input_rms: 0.0,
+                brms,
+                levels,
+                ctl,
+                kick_gate: kick.0,
+                kick_trig: kick.1,
+                snare_gate: snare.0,
+                snare_trig: snare.1,
+                rythm_gate: rythm.0,
+                rythm_trig: rythm.1,
+                centroid,
+                fms,
+                sms,
+                flux_norm,
+                beat_phase,
+                kick_bar_pos: self.kick_counts.c4.count(),
+                snare_bar_pos: self.snare_counts.c4.count(),
+            };
+
+            return TickOutput {
+                raw_input_rms: 0.0,
+                input_rms: 0.0,
+                brms,
+                levels,
+                ctl,
+                kick,
+                snare,
+                rythm,
+                kick_env: self.kick_env,
+                snare_env: self.snare_env,
+                rythm_env: self.rythm_env,
+                centroid,
+                fms,
+                sms,
+                flux: self.spectrum.flux,
+                flux_norm,
+                detect_thr: [kd.threshold, sd.threshold, rd.threshold],
+                triggers_kick,
+                triggers_snare,
+                beat_phase,
+                kick_bar_pos: self.held.kick_bar_pos,
+                snare_bar_pos: self.held.snare_bar_pos,
+                dsp_rms,
+            };
+        }
+
+        let n_hops = prepare_hops(&mut self.accum, incoming);
+        if n_hops == 0 {
+            let env_decay = (-dt / 0.12).exp();
+            self.kick_env *= env_decay;
+            self.snare_env *= env_decay;
+            self.rythm_env *= env_decay;
+
+            if !(kd.trigger_hold_enabled && kd.trigger_hold_s > 0.0) {
+                self.held.kick_trig = 0.0;
+            }
+            if !(sd.trigger_hold_enabled && sd.trigger_hold_s > 0.0) {
+                self.held.snare_trig = 0.0;
+            }
+            if !(rd.trigger_hold_enabled && rd.trigger_hold_s > 0.0) {
+                self.held.rythm_trig = 0.0;
+            }
+            if cfg.control.enabled {
+                kd.threshold = self.held.ctl.kick_thresh;
+                sd.threshold = self.held.ctl.snare_thresh;
+            }
+
+            let dsp_rms = if cfg.dsp_rmspower {
+                cfg.dsp_gain.apply(self.held.input_rms)
+            } else {
+                0.0
+            };
+
+            return TickOutput {
+                raw_input_rms: self.held.raw_input_rms,
+                input_rms: self.held.input_rms,
+                brms: self.held.brms,
+                levels: self.held.levels,
+                ctl: self.held.ctl,
+                kick: (self.held.kick_gate, self.held.kick_trig),
+                snare: (self.held.snare_gate, self.held.snare_trig),
+                rythm: (self.held.rythm_gate, self.held.rythm_trig),
+                kick_env: self.kick_env,
+                snare_env: self.snare_env,
+                rythm_env: self.rythm_env,
+                centroid: self.held.centroid,
+                fms: self.held.fms,
+                sms: self.held.sms,
+                flux: self.spectrum.flux,
+                flux_norm: self.held.flux_norm,
+                detect_thr: [kd.threshold, sd.threshold, rd.threshold],
+                triggers_kick: (0.0, 0.0, 0.0),
+                triggers_snare: (0.0, 0.0, 0.0),
+                beat_phase: self.held.beat_phase,
+                kick_bar_pos: self.held.kick_bar_pos,
+                snare_bar_pos: self.held.snare_bar_pos,
+                dsp_rms,
+            };
+        }
+
+        let hop_dt = HOP_SIZE as f32 / sample_rate.max(1.0);
+        let peak_decay = (-hop_dt / 3.0).exp();
+        let env_decay = (-hop_dt / 0.12).exp();
+        let mut latch = TriggerLatch::default();
+        let mut hop_buf = [0.0f32; HOP_SIZE];
+
+        let mut last_raw_input_rms = 0.0;
+        let mut last_input_rms = 0.0;
+        let mut last_brms = [0.0; 3];
+        let mut last_levels = [0.0; 3];
+        let mut last_ctl = crate::control::ControlOut::default();
+        let mut last_kick = (0.0, 0.0);
+        let mut last_snare = (0.0, 0.0);
+        let mut last_rythm = (0.0, 0.0);
+        let mut last_centroid = 0.0;
+        let mut last_fms = 0.0;
+        let mut last_sms = 0.0;
+        let mut last_flux_norm = 0.0;
+        let mut last_detect_thr = [kd.threshold, sd.threshold, rd.threshold];
+
+        for h in 0..n_hops {
+            hop_buf.copy_from_slice(&self.accum[h * HOP_SIZE..(h + 1) * HOP_SIZE]);
+            let (raw_rms, in_rms) = preprocess_input_frame(&mut hop_buf, cfg);
+            let ctl = self.controller.step(in_rms, &cfg.control, hop_dt);
+            let adaptive_gains = [ctl.low_gain, ctl.mid_gain, ctl.high_gain];
+            let (brms, levels) = self.band_bank.process_frame(
+                &hop_buf,
+                &cfg.bands,
+                adaptive_gains,
+                cfg.control.enabled,
+                hop_dt,
+            );
+
+            self.spectrum.push_block(&hop_buf);
+            let centroid = cfg.spectral.centroid(self.spectrum.centroid_bins);
+            let e = self.spectrum.energy;
+            let fms_e = self
+                .fms_smooth
+                .process(e, cfg.spectral.fms_smooth_s.max(0.0), hop_dt);
+            let sms_e = self
+                .sms_smooth
+                .process(e, cfg.spectral.sms_smooth_s.max(0.0), hop_dt);
+            let fms = cfg.spectral.fms(fms_e);
+            let sms = cfg.spectral.sms(sms_e);
+
+            if cfg.control.enabled {
+                kd.threshold = ctl.kick_thresh;
+                sd.threshold = ctl.snare_thresh;
+            }
+
+            self.flux_peak = (self.flux_peak * peak_decay)
+                .max(self.spectrum.flux)
+                .max(1e-6);
+            let flux_norm = (self.spectrum.flux / self.flux_peak).clamp(0.0, 1.0);
+
+            let kick = self.kick_det.process(brms[0], &kd, hop_dt);
+            let snare = self.snare_det.process(brms[2], &sd, hop_dt);
+            let rythm = self.rythm_det.process(flux_norm, &rd, hop_dt);
+
+            self.kick_env = (self.kick_env * env_decay).max(kick.1);
+            self.snare_env = (self.snare_env * env_decay).max(snare.0.max(snare.1));
+            self.rythm_env = (self.rythm_env * env_decay).max(rythm.1);
+
+            let kc = self.kick_counts.process(kick.1);
+            let sc = self.snare_counts.process(snare.1);
+            latch.record_hop(kick.1, snare.1, rythm.1, kc, sc);
+
+            last_raw_input_rms = raw_rms;
+            last_input_rms = in_rms;
+            last_brms = brms;
+            last_levels = levels;
+            last_ctl = ctl;
+            last_kick = kick;
+            last_snare = snare;
+            last_rythm = rythm;
+            last_centroid = centroid;
+            last_fms = fms;
+            last_sms = sms;
+            last_flux_norm = flux_norm;
+            last_detect_thr = [kd.threshold, sd.threshold, rd.threshold];
+        }
+        self.accum.drain(..n_hops * HOP_SIZE);
+
+        let beat_phase = self.kick_counts.c4.phase();
+        let kick_bar_pos = self.kick_counts.c4.count();
+        let snare_bar_pos = self.snare_counts.c4.count();
+        let dsp_rms = if cfg.dsp_rmspower {
+            cfg.dsp_gain.apply(last_input_rms)
+        } else {
+            0.0
+        };
+
+        self.held = HeldTickState {
+            raw_input_rms: last_raw_input_rms,
+            input_rms: last_input_rms,
+            brms: last_brms,
+            levels: last_levels,
+            ctl: last_ctl,
+            kick_gate: last_kick.0,
+            kick_trig: last_kick.1,
+            snare_gate: last_snare.0,
+            snare_trig: last_snare.1,
+            rythm_gate: last_rythm.0,
+            rythm_trig: last_rythm.1,
+            centroid: last_centroid,
+            fms: last_fms,
+            sms: last_sms,
+            flux_norm: last_flux_norm,
+            beat_phase,
+            kick_bar_pos,
+            snare_bar_pos,
+        };
+
+        TickOutput {
+            raw_input_rms: last_raw_input_rms,
+            input_rms: last_input_rms,
+            brms: last_brms,
+            levels: last_levels,
+            ctl: last_ctl,
+            kick: (last_kick.0, latch.kick),
+            snare: (last_snare.0, latch.snare),
+            rythm: (last_rythm.0, latch.rythm),
+            kick_env: self.kick_env,
+            snare_env: self.snare_env,
+            rythm_env: self.rythm_env,
+            centroid: last_centroid,
+            fms: last_fms,
+            sms: last_sms,
+            flux: self.spectrum.flux,
+            flux_norm: last_flux_norm,
+            detect_thr: last_detect_thr,
+            triggers_kick: (latch.k4, latch.k8, latch.k16),
+            triggers_snare: (latch.s4, latch.s8, latch.s16),
+            beat_phase,
+            kick_bar_pos,
+            snare_bar_pos,
+            dsp_rms,
+        }
+    }
+}
+
 fn run(shared: Arc<Shared>) {
     let mut sample_rate = 48000.0f32;
     let cfg0 = shared.config.load();
@@ -88,26 +546,12 @@ fn run(shared: Arc<Shared>) {
     }
 
     warn_incomplete_config(&cfg0);
-    let mut band_bank = BandBank::new(&cfg0.bands, sample_rate);
+    let mut pipeline = DspPipeline::new(&cfg0.bands, sample_rate);
     let mut last_cfg_version = shared.config.version();
-    let mut kick_det = BeatDetector::default();
-    let mut snare_det = BeatDetector::default();
-    let mut rythm_det = BeatDetector::default();
-    let mut kick_counts = CounterBank::default();
-    let mut snare_counts = CounterBank::default();
-    let mut controller = Controller::default();
-    let mut spectrum = Spectrum::new(FFT_SIZE);
-    let mut fms_smooth = crate::dsp::SmoothFilter::default();
-    let mut sms_smooth = crate::dsp::SmoothFilter::default();
     let mut trigger_state = TriggerState::default();
     let mut frame_id: u64 = 0;
 
-    let mut frame: Vec<f32> = Vec::with_capacity(8192);
-
-    let mut flux_peak = 1e-6f32;
-    let mut kick_env = 0.0f32;
-    let mut snare_env = 0.0f32;
-    let mut rythm_env = 0.0f32;
+    let mut incoming: Vec<f32> = Vec::with_capacity(8192);
 
     diag::info("engine", "движок запущен");
 
@@ -128,12 +572,7 @@ fn run(shared: Arc<Shared>) {
             consumer = c;
             sample_rate = sr;
             let rcfg = shared.config.load();
-            band_bank.redesign(&rcfg.bands, sample_rate);
-            kick_det = BeatDetector::default();
-            snare_det = BeatDetector::default();
-            rythm_det = BeatDetector::default();
-            kick_counts = CounterBank::default();
-            snare_counts = CounterBank::default();
+            pipeline.reset_on_audio_restart(&rcfg.bands, sample_rate);
             trigger_state = TriggerState::default();
             shared.timeline.reset();
             diag::debug(
@@ -147,19 +586,16 @@ fn run(shared: Arc<Shared>) {
         let cfg_version = shared.config.version();
         if cfg_version != last_cfg_version {
             warn_incomplete_config(&cfg);
-            band_bank.redesign(&cfg.bands, sample_rate);
+            pipeline.band_bank.redesign(&cfg.bands, sample_rate);
             last_cfg_version = cfg_version;
             diag::debug("engine", format!("config v{cfg_version}: band_bank redesign"));
         }
 
-        frame.clear();
+        incoming.clear();
         let ring_occupied = if let Some(cons) = consumer.as_mut() {
             let n = cons.occupied_len();
             while let Some(s) = cons.try_pop() {
-                frame.push(s);
-                if frame.len() >= 8192 {
-                    break;
-                }
+                incoming.push(s);
             }
             n
         } else {
@@ -167,75 +603,23 @@ fn run(shared: Arc<Shared>) {
         };
         let ring_fill = ring_occupied as f32 / RING_CAP as f32;
 
-        let (raw_input_rms, input_rms) = preprocess_input_frame(&mut frame, &cfg);
-
-        let ctl = controller.step(input_rms, &cfg.control, dt);
-
-        let adaptive_gains = [ctl.low_gain, ctl.mid_gain, ctl.high_gain];
-        let (brms, levels) = band_bank.process_frame(
-            &frame,
-            &cfg.bands,
-            adaptive_gains,
-            cfg.control.enabled,
-            dt,
-        );
-
-        if !frame.is_empty() {
-            spectrum.push_block(&frame);
-        }
-        let centroid = cfg.spectral.centroid(spectrum.centroid_bins);
-        let e = spectrum.energy;
-        let fms_e = fms_smooth.process(e, cfg.spectral.fms_smooth_s.max(0.0), dt);
-        let sms_e = sms_smooth.process(e, cfg.spectral.sms_smooth_s.max(0.0), dt);
-        let fms = cfg.spectral.fms(fms_e);
-        let sms = cfg.spectral.sms(sms_e);
-
-        let mut kd = detector_or_disabled(&cfg.detectors, 0, "kick");
-        let mut sd = detector_or_disabled(&cfg.detectors, 1, "snare");
-        let rd = detector_or_disabled(&cfg.detectors, 2, "rythm");
-        if cfg.control.enabled {
-            kd.threshold = ctl.kick_thresh;
-            sd.threshold = ctl.snare_thresh;
-        }
-
-        let peak_decay = (-dt / 3.0).exp();
-        flux_peak = (flux_peak * peak_decay).max(spectrum.flux).max(1e-6);
-        let flux_norm = (spectrum.flux / flux_peak).clamp(0.0, 1.0);
-
-        let kick = kick_det.process(brms[0], &kd, dt);
-        let snare = snare_det.process(brms[2], &sd, dt);
-        let rythm = rythm_det.process(flux_norm, &rd, dt);
-
-        let env_decay = (-dt / 0.12).exp();
-        kick_env = (kick_env * env_decay).max(kick.1);
-        snare_env = (snare_env * env_decay).max(snare.0.max(snare.1));
-        rythm_env = (rythm_env * env_decay).max(rythm.1);
-
-        let (k4, k8, k16) = kick_counts.process(kick.1);
-        let (s4, s8, s16) = snare_counts.process(snare.1);
-        let beat_phase = kick_counts.c4.phase();
-
-        let dsp_rms = if cfg.dsp_rmspower {
-            cfg.dsp_gain.apply(rms_power(&frame))
-        } else {
-            0.0
-        };
+        let out = pipeline.step_tick(&cfg, &incoming, audio.is_some(), sample_rate, dt);
 
         frame_id += 1;
         let analysis = AnalysisFrame {
             frame_id,
             t_mono: shared.timeline.mono_secs(),
-            beat_phase,
-            levels,
-            kick,
-            snare,
-            rythm,
-            centroid,
-            fms,
-            sms,
-            triggers_kick: (k4, k8, k16),
-            triggers_snare: (s4, s8, s16),
-            dsp_rms,
+            beat_phase: out.beat_phase,
+            levels: out.levels,
+            kick: out.kick,
+            snare: out.snare,
+            rythm: out.rythm,
+            centroid: out.centroid,
+            fms: out.fms,
+            sms: out.sms,
+            triggers_kick: out.triggers_kick,
+            triggers_snare: out.triggers_snare,
+            dsp_rms: out.dsp_rms,
         };
 
         let snapshot = build_snapshot(&analysis, &cfg, &mut trigger_state);
@@ -249,34 +633,37 @@ fn run(shared: Arc<Shared>) {
         }
         shared.osc_out.publish(snapshot);
 
-        let n = spectrum.mags.len().min(SPECTRUM_DRAW_BINS);
+        let n = pipeline.spectrum.mags.len().min(SPECTRUM_DRAW_BINS);
         let mut metrics = Metrics::default();
-        metrics.device_name = audio.as_ref().map(|a| a.device_name.clone()).unwrap_or_else(|| "-".into());
+        metrics.device_name = audio
+            .as_ref()
+            .map(|a| a.device_name.clone())
+            .unwrap_or_else(|| "-".into());
         metrics.sample_rate = sample_rate;
-        metrics.raw_input_rms = raw_input_rms;
-        metrics.input_rms = input_rms;
-        metrics.band_levels = levels;
-        metrics.band_rms = brms;
-        metrics.kick = kick;
-        metrics.snare = snare;
-        metrics.rythm = rythm;
-        metrics.kick_env = kick_env;
-        metrics.snare_env = snare_env;
-        metrics.rythm_env = rythm_env;
-        metrics.control = ctl;
-        metrics.centroid = centroid;
-        metrics.fms = fms;
-        metrics.sms = sms;
-        metrics.flux = spectrum.flux;
-        metrics.detect = [brms[0], brms[2], flux_norm];
-        metrics.detect_thr = [kd.threshold, sd.threshold, rd.threshold];
-        metrics.dsp_rms = dsp_rms;
-        metrics.beat_phase = beat_phase;
-        metrics.kick_bar_pos = kick_counts.c4.count();
-        metrics.snare_bar_pos = snare_counts.c4.count();
+        metrics.raw_input_rms = out.raw_input_rms;
+        metrics.input_rms = out.input_rms;
+        metrics.band_levels = out.levels;
+        metrics.band_rms = out.brms;
+        metrics.kick = out.kick;
+        metrics.snare = out.snare;
+        metrics.rythm = out.rythm;
+        metrics.kick_env = out.kick_env;
+        metrics.snare_env = out.snare_env;
+        metrics.rythm_env = out.rythm_env;
+        metrics.control = out.ctl;
+        metrics.centroid = out.centroid;
+        metrics.fms = out.fms;
+        metrics.sms = out.sms;
+        metrics.flux = out.flux;
+        metrics.detect = [out.brms[0], out.brms[2], out.flux_norm];
+        metrics.detect_thr = out.detect_thr;
+        metrics.dsp_rms = out.dsp_rms;
+        metrics.beat_phase = out.beat_phase;
+        metrics.kick_bar_pos = out.kick_bar_pos;
+        metrics.snare_bar_pos = out.snare_bar_pos;
         metrics.compute_frame_id = frame_id;
         if n > 0 {
-            metrics.spectrum[..n].copy_from_slice(&spectrum.mags[..n]);
+            metrics.spectrum[..n].copy_from_slice(&pipeline.spectrum.mags[..n]);
         }
         metrics.spectrum_len = n;
         metrics.osc_channels = osc_channels;
@@ -445,5 +832,98 @@ mod tests {
         let (raw_rms, gained_rms) = preprocess_input_frame(&mut frame, &cfg);
         assert!((raw_rms - 0.25).abs() < 1e-6);
         assert!((gained_rms - 1.0).abs() < 1e-6);
+    }
+
+    fn sine_hop(freq_hz: f32, sr: f32, amp: f32, len: usize) -> Vec<f32> {
+        (0..len)
+            .map(|i| amp * (2.0 * std::f32::consts::PI * freq_hz * i as f32 / sr).sin())
+            .collect()
+    }
+
+    #[test]
+    fn prepare_hops_keeps_remainder_and_trims_oldest_on_overflow() {
+        let mut accum = Vec::new();
+        let part1: Vec<f32> = (0..200).map(|i| i as f32).collect();
+        assert_eq!(prepare_hops(&mut accum, &part1), 0);
+        assert_eq!(accum.len(), 200);
+
+        let part2: Vec<f32> = (200..300).map(|i| i as f32).collect();
+        let hops = prepare_hops(&mut accum, &part2);
+        assert_eq!(hops, 1);
+        accum.drain(..hops * HOP_SIZE);
+        assert_eq!(accum.len(), 44);
+        assert_eq!(accum[0], 256.0);
+
+        // При переполнении > 8192 обрезаются самые старые сэмплы, а число хопов за тик <= 8.
+        accum.clear();
+        let big: Vec<f32> = (0..10_000).map(|i| i as f32).collect();
+        let hops_big = prepare_hops(&mut accum, &big);
+        assert_eq!(accum.len(), MAX_ACCUM_SAMPLES);
+        assert_eq!(accum[0], (10_000 - MAX_ACCUM_SAMPLES) as f32);
+        assert_eq!(hops_big, MAX_HOPS_PER_TICK);
+    }
+
+    #[test]
+    fn empty_tick_holds_gate_and_brms_and_resets_single_frame_impulses() {
+        let mut cfg = Config::default();
+        cfg.compressor.enabled = false;
+        cfg.control.enabled = false;
+        cfg.detectors[0].threshold = 0.05;
+        cfg.detectors[0].trigger_hold_enabled = false;
+
+        let sr = 48_000.0;
+        let dt = 1.0 / 120.0;
+        let mut pipe = DspPipeline::new(&cfg.bands, sr);
+
+        let loud = sine_hop(80.0, sr, 1.0, HOP_SIZE);
+        let out1 = pipe.step_tick(&cfg, &loud, true, sr, dt);
+        assert!(out1.brms[0] > 0.05, "expected brms[0] > 0.05, got {}", out1.brms[0]);
+        assert_eq!(out1.kick.0, 1.0);
+        assert_eq!(out1.kick.1, 1.0);
+        assert_eq!(out1.triggers_kick.0, 1.0);
+
+        // Пустой тик при живом аудио: gate/brms держатся, env затухает, однокадровые импульсы -> 0.
+        let out2 = pipe.step_tick(&cfg, &[], true, sr, dt);
+        assert_eq!(out2.brms[0], out1.brms[0]);
+        assert_eq!(out2.input_rms, out1.input_rms);
+        assert_eq!(out2.raw_input_rms, out1.raw_input_rms);
+        assert_eq!(out2.kick.0, 1.0);
+        assert_eq!(out2.kick.1, 0.0);
+        assert_eq!(out2.triggers_kick, (0.0, 0.0, 0.0));
+        assert!(out2.kick_env < out1.kick_env);
+
+        // Без аудиоустройства всё плавно зануляется.
+        let out_no_audio = pipe.step_tick(&cfg, &[], false, sr, dt);
+        assert_eq!(out_no_audio.input_rms, 0.0);
+        assert_eq!(out_no_audio.brms[0], 0.0);
+    }
+
+    #[test]
+    fn multi_hop_burst_latches_impulse_from_first_hop() {
+        let mut cfg = Config::default();
+        cfg.compressor.enabled = false;
+        cfg.control.enabled = false;
+        cfg.detectors[0].threshold = 0.2;
+        cfg.detectors[0].trigger_hold_enabled = false;
+        cfg.detectors[1].threshold = 0.2;
+        cfg.detectors[1].trigger_hold_enabled = false;
+
+        let sr = 48_000.0;
+        let dt = 1.0 / 120.0;
+        let mut pipe = DspPipeline::new(&cfg.bands, sr);
+
+        // Первый хоп — удар 80 Гц + 8 кГц, второй и третий — тишина.
+        let low = sine_hop(80.0, sr, 1.0, HOP_SIZE);
+        let high = sine_hop(8_000.0, sr, 0.5, HOP_SIZE);
+        let mut burst: Vec<f32> = low.iter().zip(&high).map(|(a, b)| a + b).collect();
+        burst.extend(std::iter::repeat_n(0.0f32, HOP_SIZE * 2));
+
+        let out = pipe.step_tick(&cfg, &burst, true, sr, dt);
+        assert_eq!(out.kick.1, 1.0, "kick impulse from hop 1 must be latched");
+        assert_eq!(out.snare.1, 1.0, "snare impulse from hop 1 must be latched");
+        assert_eq!(out.triggers_kick.0, 1.0, "k4 impulse from hop 1 must be latched");
+        assert_eq!(out.triggers_snare.0, 1.0, "s4 impulse from hop 1 must be latched");
+        // ВЧ-фильтр 3500 Гц затухает за пару миллисекунд — к 3-му хопу gate уже 0, а импульс сохранён.
+        assert_eq!(out.snare.0, 0.0, "latest snare gate on silent hop 3 should be 0");
     }
 }
