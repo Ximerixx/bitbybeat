@@ -48,6 +48,7 @@ pub struct App {
     display_metrics: Metrics,
     show_osc_channels: bool,
     show_poster: bool,
+    calib_ui: crate::calib::ui::CalibUiState,
     probe: Option<ProbeId>,
     probe_hist: ProbeHistory,
 }
@@ -87,6 +88,7 @@ impl App {
             display_metrics: Metrics::default(),
             show_osc_channels: false,
             show_poster: false,
+            calib_ui: crate::calib::ui::CalibUiState::default(),
             probe: None,
             probe_hist: ProbeHistory::new(),
         }
@@ -596,6 +598,10 @@ impl eframe::App for App {
                     if ui.button("Схема").clicked() {
                         self.show_poster = true;
                     }
+                    if ui.button("Калибровка").clicked() {
+                        self.calib_ui.refresh_lists();
+                        self.calib_ui.open = true;
+                    }
                     ui.separator();
                     if ui.add_enabled(self.undo.can_undo(), egui::Button::new("undo")).clicked() {
                         if let Some(prev) = self.undo.undo(&self.cfg_edit) {
@@ -644,6 +650,45 @@ impl eframe::App for App {
         if self.show_osc_channels {
             osc_channels_window(self, ctx);
         }
+        match crate::calib::ui::calib_window(
+            &mut self.calib_ui,
+            ctx,
+            &shared,
+            &self.cfg_edit,
+            &m.device_name,
+        ) {
+            crate::calib::ui::CalibUiAction::None => {}
+            crate::calib::ui::CalibUiAction::ApplyConfig {
+                config,
+                restart_audio,
+            } => {
+                let prev = self.cfg_edit.clone();
+                self.cfg_edit = config;
+                self.undo.record_change(prev, &self.cfg_edit);
+                self.sync_host_edit();
+                if restart_audio {
+                    self.apply_audio_restart();
+                } else {
+                    self.commit_config_only();
+                }
+                self.status = "применён откалиброванный пресет".into();
+            }
+            crate::calib::ui::CalibUiAction::ApplyAndSave {
+                config,
+                path,
+                restart_audio,
+            } => {
+                let prev = self.cfg_edit.clone();
+                self.cfg_edit = config;
+                self.undo.record_change(prev, &self.cfg_edit);
+                self.sync_host_edit();
+                self.preset_path = path;
+                if restart_audio {
+                    self.apply_audio_restart();
+                }
+                self.status = self.save_preset_file();
+            }
+        }
 
         // ─── Левая панель: вход + пресеты ───
         egui::SidePanel::left("left").resizable(true).default_width(320.0).show(ctx, |ui| {
@@ -670,84 +715,27 @@ impl eframe::App for App {
                         ui.selectable_value(&mut cfg.input.source, Source::Device, "Устройство");
                     });
 
-                let prev_device = cfg.input.device.clone();
                 let pm = ui.checkbox(&mut cfg.input.prefer_monitor, "предпочитать системный звук")
-                    .on_hover_text("автоматически выбрать то, что играет в колонках: monitor-источник (Linux) или loopback вывода (Windows)");
+                    .on_hover_text("при режиме «Авто» автоматически выбрать системный звук: monitor (Linux) или loopback вывода (Windows)");
                 if pm.changed() && cfg.input.prefer_monitor {
                     if let Some(mon) = self.pulse_sources.iter().find(|s| s.is_monitor) {
                         cfg.input.pulse_source = Some(mon.name.clone());
+                        cfg.input.device = None;
                     } else if audio::loopback_supported() {
                         cfg.input.pulse_source = None;
                         cfg.input.device = Some(audio::LOOPBACK_PREFIX.to_string());
                     }
                 }
 
-                // PulseAudio-источники есть только там, где запущен Pulse/PipeWire. Но если пресет
-                // принёс pulse_source с другой машины, комбо нужно показать всё равно — иначе выбор
-                // устройства заблокирован, а снять блокировку нечем.
-                if !self.pulse_sources.is_empty() || cfg.input.pulse_source.is_some() {
-                    let cur_pulse = match &cfg.input.pulse_source {
-                        Some(n) => self.pulse_sources.iter().find(|s| &s.name == n)
-                            .map(|s| s.label().to_string()).unwrap_or_else(|| n.clone()),
-                        None => "- нет (устройство) -".into(),
-                    };
-                    egui::ComboBox::from_label("pulse source (monitor)")
-                        .selected_text(cur_pulse)
-                        .width(280.0)
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut cfg.input.pulse_source, None, "- нет (устройство) -");
-                            for s in &self.pulse_sources {
-                                let tag = if s.is_monitor { format!("[mon] {}", s.label()) } else { s.label().to_string() };
-                                ui.selectable_value(&mut cfg.input.pulse_source, Some(s.name.clone()), tag);
-                            }
-                        })
-                        .response
-                        .on_hover_text("захват системного звука: выберите [mon] monitor вашего выхода (через parec, без паник cpal)");
-                }
-
-                let cur = match &cfg.input.device {
-                    Some(n) if audio::is_loopback_name(n) => {
-                        let base = audio::display_device_name(n);
-                        if base.is_empty() {
-                            "[loopback] вывод по умолчанию".to_string()
-                        } else {
-                            format!("[loopback] {base}")
-                        }
-                    }
-                    Some(n) => n.clone(),
-                    None => "- default -".into(),
-                };
-                ui.add_enabled_ui(cfg.input.pulse_source.is_none(), |ui| {
-                    egui::ComboBox::from_label("устройство")
-                        .selected_text(cur)
-                        .width(280.0)
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut cfg.input.device, None, "- default -");
-                            if audio::loopback_supported() {
-                                ui.selectable_value(
-                                    &mut cfg.input.device,
-                                    Some(audio::LOOPBACK_PREFIX.to_string()),
-                                    "[loopback] вывод по умолчанию",
-                                );
-                            }
-                            for d in &self.devices {
-                                let base = format!("{} [{}ch]", audio::display_device_name(&d.name), d.channels);
-                                let tag = if d.is_loopback {
-                                    format!("[loopback] {base}")
-                                } else if audio::is_monitor(&d.name) {
-                                    format!("[mon] {base}")
-                                } else {
-                                    base
-                                };
-                                ui.selectable_value(&mut cfg.input.device, Some(d.name.clone()), tag);
-                            }
-                        })
-                        .response
-                        .on_hover_text("[loopback] — то, что играет в колонках (системный вывод)");
-                });
-                if cfg.input.device != prev_device {
-                    cfg.input.channels_pick.clear();
-                }
+                ui.label("Аудиовход:");
+                crate::audio_picker::main_input_picker_ui(
+                    ui,
+                    "main_audio_input_picker",
+                    290.0,
+                    &mut cfg.input,
+                    &self.pulse_sources,
+                    &self.devices,
+                );
 
                 // Выбор каналов для многоканальных устройств (микшер/интерфейс, в т.ч. при device: None).
                 if cfg.input.pulse_source.is_none() {

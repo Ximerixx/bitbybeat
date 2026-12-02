@@ -641,6 +641,7 @@ fn run(shared: Arc<Shared>) {
             0
         };
         let ring_fill = ring_occupied as f32 / RING_CAP as f32;
+        shared.calib_tap.push_if_active(&incoming, sample_rate);
 
         let out = pipeline.step_tick(&cfg, &incoming, audio.is_some(), sample_rate, dt);
 

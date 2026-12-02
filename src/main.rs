@@ -5,6 +5,8 @@
 
 
 mod audio;
+mod audio_picker;
+mod calib;
 mod config;
 mod control;
 mod detect;
@@ -74,6 +76,15 @@ fn main() -> eframe::Result<()> {
         diag::init(LogBus::new(64));
         probe_input(args.get(i + 1).map(|s| s.as_str()));
         return Ok(());
+    }
+
+    match calib::try_handle_cli(&args) {
+        Ok(true) => return Ok(()),
+        Ok(false) => {}
+        Err(e) => {
+            eprintln!("ошибка калибровки: {e:#}");
+            std::process::exit(1);
+        }
     }
 
     if std::env::args().any(|a| a == "--list-devices") {

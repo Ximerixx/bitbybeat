@@ -404,12 +404,68 @@ impl TriggerQueue {
     }
 }
 
+/// Неинвазивный захват сырого моно-входа из `engine` для живой калибровки.
+/// При `active == false` стоит ровно один relaxed-load за тик движка.
+pub struct CalibAudioTap {
+    active: AtomicBool,
+    sample_rate_bits: AtomicU32,
+    samples: Mutex<Vec<f32>>,
+}
+
+impl CalibAudioTap {
+    pub fn new() -> Self {
+        Self {
+            active: AtomicBool::new(false),
+            sample_rate_bits: AtomicU32::new(48000.0f32.to_bits()),
+            samples: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn start(&self) {
+        lock_or_recover(&self.samples, "calib_tap").clear();
+        self.active.store(true, Ordering::Release);
+    }
+
+    pub fn stop(&self) {
+        self.active.store(false, Ordering::Release);
+    }
+
+    pub fn stop_and_take(&self) -> (Vec<f32>, f32) {
+        self.active.store(false, Ordering::Release);
+        let sr = f32::from_bits(self.sample_rate_bits.load(Ordering::Relaxed));
+        let data = std::mem::take(&mut *lock_or_recover(&self.samples, "calib_tap"));
+        (data, sr)
+    }
+
+    pub fn snapshot(&self) -> (Vec<f32>, f32) {
+        let sr = f32::from_bits(self.sample_rate_bits.load(Ordering::Relaxed));
+        let data = lock_or_recover(&self.samples, "calib_tap").clone();
+        (data, sr)
+    }
+
+    #[inline]
+    pub fn push_if_active(&self, block: &[f32], sample_rate: f32) {
+        if !self.active.load(Ordering::Relaxed) || block.is_empty() {
+            return;
+        }
+        self.sample_rate_bits
+            .store(sample_rate.to_bits(), Ordering::Relaxed);
+        let mut guard = lock_or_recover(&self.samples, "calib_tap");
+        // Защита от бесконечного роста памяти (макс ~120 сек @ 48 кГц = 5.76M сэмплов)
+        const MAX_CAP: usize = 48000 * 120;
+        if guard.len() + block.len() <= MAX_CAP {
+            guard.extend_from_slice(block);
+        }
+    }
+}
+
 pub struct Shared {
     pub config: ConfigHandle,
     pub metrics: MetricsDoubleBuffer,
     pub osc_out: OscDoubleBuffer,
     pub timeline: Timeline,
     pub trigger_queue: TriggerQueue,
+    pub calib_tap: CalibAudioTap,
     pub logs: Arc<LogBus>,
     pub running: AtomicBool,
     pub restart_audio: AtomicBool,
@@ -423,6 +479,7 @@ impl Shared {
             osc_out: OscDoubleBuffer::new(),
             timeline: Timeline::new(),
             trigger_queue: TriggerQueue::new(),
+            calib_tap: CalibAudioTap::new(),
             logs,
             running: AtomicBool::new(true),
             restart_audio: AtomicBool::new(false),

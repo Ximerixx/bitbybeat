@@ -196,6 +196,67 @@ impl PulseSource {
     }
 }
 
+/// PulseAudio/PipeWire-выход (sink) для воспроизведения калибровочного сигнала через `pacat`.
+#[derive(Clone, Debug)]
+pub struct PulseSink {
+    pub name: String,
+    pub description: String,
+}
+
+impl PulseSink {
+    pub fn label(&self) -> &str {
+        if self.description.is_empty() { &self.name } else { &self.description }
+    }
+}
+
+/// Список выходов PulseAudio/PipeWire через `pactl list sinks`.
+pub fn list_pulse_sinks() -> Vec<PulseSink> {
+    let res = match std::process::Command::new("pactl")
+        .env("LC_ALL", "C")
+        .args(["list", "sinks"])
+        .output()
+    {
+        Ok(res) => res,
+        Err(e) => {
+            crate::diag::debug("audio", format!("pactl list sinks недоступен: {e}"));
+            return Vec::new();
+        }
+    };
+    if !res.status.success() {
+        let err = String::from_utf8_lossy(&res.stderr);
+        crate::diag::warn("audio", format!("pactl list sinks failed: {}", err.trim()));
+        return Vec::new();
+    }
+    parse_pulse_sinks(&String::from_utf8_lossy(&res.stdout))
+}
+
+fn parse_pulse_sinks(text: &str) -> Vec<PulseSink> {
+    let mut out = Vec::new();
+    let mut name: Option<String> = None;
+    let mut description = String::new();
+
+    let flush = |name: &mut Option<String>, description: &mut String, out: &mut Vec<PulseSink>| {
+        if let Some(n) = name.take() {
+            out.push(PulseSink {
+                name: n,
+                description: std::mem::take(description),
+            });
+        }
+    };
+
+    for line in text.lines() {
+        if line.starts_with("Sink #") {
+            flush(&mut name, &mut description, &mut out);
+        } else if let Some(v) = line.trim().strip_prefix("Name: ") {
+            name = Some(v.trim().to_string());
+        } else if let Some(v) = line.trim().strip_prefix("Description: ") {
+            description = v.trim().to_string();
+        }
+    }
+    flush(&mut name, &mut description, &mut out);
+    out
+}
+
 /// Список источников PulseAudio через `pactl list sources` (с `LC_ALL=C` для стабильных меток).
 /// На Pulse/PipeWire это единственный способ увидеть monitor выходов (cpal/ALSA их не отдаёт),
 /// плюс тут есть человекочитаемые Description вместо `hw:CARD=…`.
@@ -638,5 +699,23 @@ Source #1
         assert!(is_monitor("alsa_output.stereo.monitor"));
         assert!(is_monitor("Loopback Device"));
         assert!(!is_monitor("Built-in Audio Analog Stereo"));
+    }
+
+    #[test]
+    fn parses_pulse_sinks_name_and_description() {
+        let sample = "\
+Sink #105
+\tState: RUNNING
+\tName: alsa_output.pci-0000_00_1f.3.analog-stereo
+\tDescription: Built-in Audio Analog Stereo
+Sink #106
+\tName: alsa_output.usb-BEHRINGER_X18_XR18.pro-output-0
+\tDescription: X18/XR18 Pro
+";
+        let got = parse_pulse_sinks(sample);
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].name, "alsa_output.pci-0000_00_1f.3.analog-stereo");
+        assert_eq!(got[0].label(), "Built-in Audio Analog Stereo");
+        assert_eq!(got[1].label(), "X18/XR18 Pro");
     }
 }
