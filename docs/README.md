@@ -16,6 +16,8 @@
 - [gui-presets-diag.md](gui-presets-diag.md) — GUI (`egui`), лупа/плакат (`probe.rs`), пресеты/undo/autosave (`preset.rs`), лог-шина (`diag.rs`).
 - [gotchas.md](gotchas.md) — **читать перед правками**: скрытые баги, особенности поведения, неочевидные инварианты.
 - [detection-improvements.md](detection-improvements.md) — разбор слабых мест текущего детектирования и план улучшений (fixed hop, SuperFlux, transient ODF, snare flatness, adaptive median, PLL beat tracker).
+- [superflux-and-testing-ideas.md](superflux-and-testing-ideas.md) — как устроен `Transient (SuperFlux + PLL)`, идея процедурного `Club Torture Test` и эталонного тестирования на FLP / DAW-стемах.
+- [calib_refaq/](calib_refaq/) — архитектура и спецификация подсистемы автокалибровки тракта площадки (XR18 / микрофон ноутбука).
 - [bugs-and-audit.md](bugs-and-audit.md) — полный аудит багов (критические/функциональные/probe), UI/UX-дефектов, пробелов функционала и мёртвого кода.
 - [bugfix-packs.md](bugfix-packs.md) — нарезка всех фиксов на 3 независимых пака с нулевым пересечением файлов для параллельных агентов.
 
