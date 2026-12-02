@@ -719,6 +719,23 @@ fn run(shared: Arc<Shared>) {
     diag::info("engine", "движок остановлен");
 }
 
+fn resolve_preferred_input(
+    input: &crate::config::InputCfg,
+    pulse_sources: &[crate::audio::PulseSource],
+    loopback_ok: bool,
+) -> (Option<String>, Option<String>) {
+    if input.prefer_monitor && input.device.is_none() && input.pulse_source.is_none() {
+        if let Some(mon) = pulse_sources.iter().find(|s| s.is_monitor) {
+            return (None, Some(mon.name.clone()));
+        }
+        if loopback_ok {
+            return (Some(crate::audio::LOOPBACK_PREFIX.to_string()), None);
+        }
+        return (None, None);
+    }
+    (input.device.clone(), input.pulse_source.clone())
+}
+
 fn open_audio(
     shared: &Arc<Shared>,
     fallback_sr: f32,
@@ -732,11 +749,24 @@ fn open_audio(
             Some("файловый вход не собран (feature file-input)".into()),
         );
     }
+    let pulse_sources = if cfg.input.prefer_monitor
+        && cfg.input.device.is_none()
+        && cfg.input.pulse_source.is_none()
+    {
+        crate::audio::list_pulse_sources()
+    } else {
+        Vec::new()
+    };
+    let (device, pulse_source) = resolve_preferred_input(
+        &cfg.input,
+        &pulse_sources,
+        crate::audio::loopback_supported(),
+    );
     let rb = HeapRb::<f32>::new(RING_CAP);
     let (prod, cons) = rb.split();
     match AudioInput::open(
-        cfg.input.device.as_deref(),
-        cfg.input.pulse_source.as_deref(),
+        device.as_deref(),
+        pulse_source.as_deref(),
         &cfg.input.channels_pick,
         prod,
     ) {
@@ -1005,5 +1035,82 @@ mod tests {
         assert_ne!(band_filter_key(&c4.bands, 48_000.0), k0);
 
         assert_ne!(band_filter_key(&base.bands, 44_100.0), k0);
+    }
+
+    #[test]
+    fn resolve_preferred_input_picks_pulse_monitor_first() {
+        let input = crate::config::InputCfg::default();
+        let sources = vec![
+            crate::audio::PulseSource {
+                name: "alsa_input.mic".into(),
+                description: "Mic".into(),
+                is_monitor: false,
+            },
+            crate::audio::PulseSource {
+                name: "alsa_output.speakers.monitor".into(),
+                description: "Monitor of Speakers".into(),
+                is_monitor: true,
+            },
+        ];
+        assert_eq!(
+            resolve_preferred_input(&input, &sources, true),
+            (None, Some("alsa_output.speakers.monitor".into()))
+        );
+    }
+
+    #[test]
+    fn resolve_preferred_input_falls_back_to_loopback_without_pulse_monitor() {
+        let input = crate::config::InputCfg::default();
+        let non_monitor = vec![crate::audio::PulseSource {
+            name: "alsa_input.mic".into(),
+            description: "Mic".into(),
+            is_monitor: false,
+        }];
+        assert_eq!(
+            resolve_preferred_input(&input, &non_monitor, true),
+            (Some("loopback:".into()), None)
+        );
+        assert_eq!(resolve_preferred_input(&input, &[], false), (None, None));
+    }
+
+    #[test]
+    fn resolve_preferred_input_respects_prefer_monitor_false() {
+        let input = crate::config::InputCfg {
+            prefer_monitor: false,
+            ..Default::default()
+        };
+        let sources = vec![crate::audio::PulseSource {
+            name: "alsa_output.speakers.monitor".into(),
+            description: "Monitor".into(),
+            is_monitor: true,
+        }];
+        assert_eq!(resolve_preferred_input(&input, &sources, true), (None, None));
+    }
+
+    #[test]
+    fn resolve_preferred_input_keeps_explicit_device_or_pulse_source() {
+        let sources = vec![crate::audio::PulseSource {
+            name: "alsa_output.speakers.monitor".into(),
+            description: "Monitor".into(),
+            is_monitor: true,
+        }];
+
+        let with_dev = crate::config::InputCfg {
+            device: Some("hw:USB".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_preferred_input(&with_dev, &sources, true),
+            (Some("hw:USB".into()), None)
+        );
+
+        let with_pulse = crate::config::InputCfg {
+            pulse_source: Some("custom.source".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_preferred_input(&with_pulse, &sources, true),
+            (None, Some("custom.source".into()))
+        );
     }
 }
