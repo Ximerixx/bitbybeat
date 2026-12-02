@@ -206,13 +206,52 @@ fn build_bundle_packets(
     packets
 }
 
-fn report_send_err(shared: &Arc<Shared>, e: impl std::fmt::Display) {
+/// Задержка перед повторной попыткой `connect` при обрыве/отказе сокета.
+const CONNECT_BACKOFF: Duration = Duration::from_secs(1);
+
+fn should_drop_sender_on_err(transport: crate::config::OscTransport) -> bool {
+    matches!(transport, crate::config::OscTransport::Tcp)
+}
+
+/// Дедупликатор ошибок OSC: чтобы модальное окно и `diag::error` не бомбили GUI 60 раз/сек
+/// при одной и той же проблеме (например, упавший TCP-приёмник или неверный хост).
+#[derive(Default)]
+struct OscErrorGate {
+    last_error: Option<String>,
+}
+
+impl OscErrorGate {
+    /// Вернёт `true`, если ошибку нужно пропустить в `diag::error` (новая или изменилась).
+    fn on_error(&mut self, msg: &str) -> bool {
+        if self.last_error.as_deref() == Some(msg) {
+            return false;
+        }
+        self.last_error = Some(msg.to_string());
+        true
+    }
+
+    /// Вернёт `true`, если до этого была активна ошибка и теперь связь восстановилась.
+    fn on_ok(&mut self) -> bool {
+        self.last_error.take().is_some()
+    }
+
+    fn reset(&mut self) {
+        self.last_error = None;
+    }
+}
+
+fn report_send_err(shared: &Arc<Shared>, gate: &mut OscErrorGate, e: impl std::fmt::Display) {
     let msg = format!("{e}");
-    diag::error("osc", &msg);
+    if gate.on_error(&msg) {
+        diag::error("osc", &msg);
+    }
     shared.metrics.record_osc_err(msg);
 }
 
-fn report_send_ok(shared: &Arc<Shared>, seq: u64) {
+fn report_send_ok(shared: &Arc<Shared>, gate: &mut OscErrorGate, seq: u64) {
+    if gate.on_ok() {
+        diag::info("osc", "связь восстановлена");
+    }
     shared.metrics.record_osc_ok(seq);
 }
 
@@ -223,6 +262,8 @@ pub fn spawn(shared: Arc<Shared>) -> std::thread::JoinHandle<()> {
 fn run(shared: Arc<Shared>) {
     let mut sender: Option<OscSender> = None;
     let mut last_key = String::new();
+    let mut connect_retry_at: Option<Instant> = None;
+    let mut err_gate = OscErrorGate::default();
     let mut pending_triggers: Vec<TriggerPulse> = Vec::new();
     let mut last_immediate_frame_id: Option<u64> = None;
     let mut jitter_ema = 0.0f32;
@@ -244,23 +285,32 @@ fn run(shared: Arc<Shared>) {
 
         if osc.enabled {
             let key = format!("{:?}:{}:{}", osc.transport, osc.host, osc.port);
-            if sender.is_none() || key != last_key {
-                match OscSender::connect(osc) {
-                    Ok(s) => {
-                        diag::info("osc", format!("подключено: {key}"));
-                        diag::debug("osc", format!("transport open {key}"));
-                        sender = Some(s);
-                        last_key = key;
-                    }
-                    Err(e) => {
-                        report_send_err(&shared, e);
-                        sender = None;
-                        sleep_until(deadline);
-                        continue;
+            if key != last_key {
+                sender = None;
+                last_key = key.clone();
+                connect_retry_at = None;
+            }
+            if sender.is_none() {
+                let waiting_backoff =
+                    connect_retry_at.is_some_and(|until| Instant::now() < until);
+                if !waiting_backoff {
+                    match OscSender::connect(osc) {
+                        Ok(s) => {
+                            diag::info("osc", format!("подключено: {key}"));
+                            diag::debug("osc", format!("transport open {key}"));
+                            sender = Some(s);
+                            connect_retry_at = None;
+                        }
+                        Err(e) => {
+                            report_send_err(&shared, &mut err_gate, e);
+                            sender = None;
+                            connect_retry_at = Some(Instant::now() + CONNECT_BACKOFF);
+                        }
                     }
                 }
             }
 
+            let mut drop_sender = false;
             if let Some(s) = sender.as_mut() {
                 let snapshot = shared.osc_out.latest();
                 let send_mono = shared.timeline.mono_secs();
@@ -305,8 +355,11 @@ fn run(shared: Arc<Shared>) {
                 if !packets.is_empty() {
                     if osc.bundle {
                         match s.send_bundle(packets, timetag) {
-                            Ok(()) => report_send_ok(&shared, seq),
-                            Err(e) => report_send_err(&shared, e),
+                            Ok(()) => report_send_ok(&shared, &mut err_gate, seq),
+                            Err(e) => {
+                                report_send_err(&shared, &mut err_gate, e);
+                                drop_sender = should_drop_sender_on_err(osc.transport);
+                            }
                         }
                     } else {
                         let mut ok = true;
@@ -314,26 +367,33 @@ fn run(shared: Arc<Shared>) {
                             match encoder::encode(pkt) {
                                 Ok(buf) => {
                                     if let Err(e) = s.send_raw(&buf) {
-                                        report_send_err(&shared, e);
+                                        report_send_err(&shared, &mut err_gate, e);
                                         ok = false;
                                         break;
                                     }
                                 }
                                 Err(e) => {
-                                    report_send_err(&shared, e);
+                                    report_send_err(&shared, &mut err_gate, e);
                                     ok = false;
                                     break;
                                 }
                             }
                         }
                         if ok {
-                            report_send_ok(&shared, seq);
+                            report_send_ok(&shared, &mut err_gate, seq);
+                        } else {
+                            drop_sender = should_drop_sender_on_err(osc.transport);
                         }
                     }
                 }
             }
+            if drop_sender {
+                sender = None;
+            }
         } else {
             sender = None;
+            connect_retry_at = None;
+            err_gate.reset();
             pending_triggers.clear();
             last_immediate_frame_id = None;
             let _ = shared.trigger_queue.drain();
@@ -523,5 +583,40 @@ mod tests {
         let packets = build_bundle_packets(&snap, &mut pending, &cfg.osc, 1, 0.0);
         assert!(pending.is_empty());
         assert!(find_float_msgs(&packets, "/kick").is_empty());
+    }
+
+    #[test]
+    fn error_gate_suppresses_duplicates_until_change_or_recovery() {
+        let mut gate = OscErrorGate::default();
+        // Пока ошибок не было — on_ok не шумит про восстановление.
+        assert!(!gate.on_ok());
+
+        // Первая ошибка проходит, повтор той же глушится.
+        assert!(gate.on_error("connection refused"));
+        assert!(!gate.on_error("connection refused"));
+        assert!(!gate.on_error("connection refused"));
+
+        // Другой текст ошибки снова проходит и потом глушится.
+        assert!(gate.on_error("broken pipe"));
+        assert!(!gate.on_error("broken pipe"));
+
+        // Успешная отправка фиксирует восстановление ровно один раз.
+        assert!(gate.on_ok());
+        assert!(!gate.on_ok());
+
+        // После восстановления та же ошибка снова проходит.
+        assert!(gate.on_error("broken pipe"));
+
+        // reset молча сбрасывает без «связь восстановлена».
+        gate.reset();
+        assert!(!gate.on_ok());
+        assert!(gate.on_error("broken pipe"));
+    }
+
+    #[test]
+    fn tcp_errors_drop_sender_while_udp_errors_keep_socket() {
+        use crate::config::OscTransport;
+        assert!(should_drop_sender_on_err(OscTransport::Tcp));
+        assert!(!should_drop_sender_on_err(OscTransport::Udp));
     }
 }
