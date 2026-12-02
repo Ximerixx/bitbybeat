@@ -21,10 +21,8 @@ pub enum ProbeId {
     GainHigh,
     KickMap,
     SnareMap,
-    RythmMap,
     KickSig,
     SnareSig,
-    RythmSig,
     Spectrum,
 }
 
@@ -44,10 +42,8 @@ impl ProbeId {
             Self::GainHigh => "gain high (адаптив)",
             Self::KickMap => "к порогу kick",
             Self::SnareMap => "к порогу snare",
-            Self::RythmMap => "к порогу rythm",
             Self::KickSig => "кривая kick",
             Self::SnareSig => "кривая snare",
-            Self::RythmSig => "кривая rythm",
             Self::Spectrum => "калибровка спектра",
         }
     }
@@ -62,8 +58,8 @@ pub struct ProbeHistory {
     band_lvl: [VecDeque<f32>; 3],
     kick_x: VecDeque<f32>,
     snare_x: VecDeque<f32>,
-    rythm_x: VecDeque<f32>,
     centroid: VecDeque<f32>,
+    fms: VecDeque<f32>,
 }
 
 impl ProbeHistory {
@@ -76,8 +72,8 @@ impl ProbeHistory {
             band_lvl: [VecDeque::with_capacity(HIST), VecDeque::with_capacity(HIST), VecDeque::with_capacity(HIST)],
             kick_x: VecDeque::with_capacity(HIST),
             snare_x: VecDeque::with_capacity(HIST),
-            rythm_x: VecDeque::with_capacity(HIST),
             centroid: VecDeque::with_capacity(HIST),
+            fms: VecDeque::with_capacity(HIST),
         }
     }
 
@@ -94,8 +90,14 @@ impl ProbeHistory {
         }
         push_cap(&mut self.kick_x, m.control.kick_x);
         push_cap(&mut self.snare_x, m.control.snare_x);
-        push_cap(&mut self.rythm_x, m.control.rythm_x);
         push_cap(&mut self.centroid, m.centroid);
+        push_cap(&mut self.fms, m.fms);
+    }
+}
+
+impl Default for ProbeHistory {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -107,6 +109,7 @@ fn push_cap(q: &mut VecDeque<f32>, v: f32) {
 }
 
 fn live(id: ProbeId, m: &Metrics, cfg: &Config) -> (f32, f32) {
+    // TODO(integrator): для ProbeId::InputGain перевести вход на m.raw_input_rms после мержа Пака 1.
     let rms = m.input_rms;
     let lag = m.control.lag_value;
     match id {
@@ -126,10 +129,8 @@ fn live(id: ProbeId, m: &Metrics, cfg: &Config) -> (f32, f32) {
         }
         ProbeId::KickMap => (lag, cfg.control.kick_map.apply(lag)),
         ProbeId::SnareMap => (lag, cfg.control.snare_map.apply(lag)),
-        ProbeId::RythmMap => (lag, cfg.control.rythm_map.apply(lag)),
         ProbeId::KickSig => (m.control.kick_x, cfg.control.kick_sigmoid.eval(m.control.kick_x)),
         ProbeId::SnareSig => (m.control.snare_x, cfg.control.snare_sigmoid.eval(m.control.snare_x)),
-        ProbeId::RythmSig => (m.control.rythm_x, cfg.control.rythm_sigmoid.eval(m.control.rythm_x)),
         ProbeId::Spectrum => (m.centroid, m.fms),
     }
 }
@@ -139,10 +140,9 @@ fn series_in<'a>(id: ProbeId, h: &'a ProbeHistory) -> &'a VecDeque<f32> {
         ProbeId::InputGain | ProbeId::DspRms | ProbeId::Corr => &h.input_rms,
         ProbeId::Lag => &h.input_rms,
         ProbeId::Band(i) => &h.band_rms[i.min(2) as usize],
-        ProbeId::GainLow | ProbeId::GainMid | ProbeId::GainHigh | ProbeId::KickMap | ProbeId::SnareMap | ProbeId::RythmMap => &h.lag,
+        ProbeId::GainLow | ProbeId::GainMid | ProbeId::GainHigh | ProbeId::KickMap | ProbeId::SnareMap => &h.lag,
         ProbeId::KickSig => &h.kick_x,
         ProbeId::SnareSig => &h.snare_x,
-        ProbeId::RythmSig => &h.rythm_x,
         ProbeId::Spectrum => &h.centroid,
     }
 }
@@ -165,10 +165,8 @@ fn map_out(id: ProbeId, x: f32, cfg: &Config) -> f32 {
         }
         ProbeId::KickMap => cfg.control.kick_map.apply(x),
         ProbeId::SnareMap => cfg.control.snare_map.apply(x),
-        ProbeId::RythmMap => cfg.control.rythm_map.apply(x),
         ProbeId::KickSig => cfg.control.kick_sigmoid.eval(x),
         ProbeId::SnareSig => cfg.control.snare_sigmoid.eval(x),
-        ProbeId::RythmSig => cfg.control.rythm_sigmoid.eval(x),
         ProbeId::Spectrum => x,
     }
 }
@@ -403,7 +401,9 @@ fn band_knobs(ui: &mut egui::Ui, cfg: &mut Config, i: usize, adaptive: bool, liv
     let Some(b) = cfg.bands.get_mut(i) else { return false };
     let mut dirty = false;
     dirty |= ui.checkbox(&mut b.active, "полоса вкл").changed();
-    dirty |= ui.add(egui::DragValue::new(&mut b.cutoff_hz).speed(1.0).suffix(" Hz")).changed();
+    dirty |= ui.add(egui::DragValue::new(&mut b.cutoff_hz).range(20.0..=20000.0).speed(1.0).suffix(" Hz")).changed();
+    dirty |= ui.add(egui::DragValue::new(&mut b.rolloff_db_oct).range(6.0..=48.0).speed(0.5).prefix("спад ")).changed();
+    dirty |= ui.add(egui::DragValue::new(&mut b.resonance).range(0.1..=20.0).speed(0.01).prefix("Q ")).changed();
     dirty |= ui.add(egui::Slider::new(&mut b.pregain, 0.0..=8.0).text("до порога x")).changed();
     dirty |= ui.add(egui::Slider::new(&mut b.threshold, 0.0..=1.0).text("порог тишины")).changed();
     if adaptive {
@@ -444,7 +444,6 @@ fn knobs_for(ui: &mut egui::Ui, id: ProbeId, cfg: &mut Config, m: &Metrics) -> b
         }
         ProbeId::KickMap => gain_knobs(ui, &mut cfg.control.kick_map),
         ProbeId::SnareMap => gain_knobs(ui, &mut cfg.control.snare_map),
-        ProbeId::RythmMap => gain_knobs(ui, &mut cfg.control.rythm_map),
         ProbeId::KickSig => {
             let mut d = ui.checkbox(&mut cfg.control.kick_sigmoid.enabled, "кривая вкл").changed();
             d |= sigmoid_knobs(ui, &mut cfg.control.kick_sigmoid);
@@ -453,11 +452,6 @@ fn knobs_for(ui: &mut egui::Ui, id: ProbeId, cfg: &mut Config, m: &Metrics) -> b
         ProbeId::SnareSig => {
             let mut d = ui.checkbox(&mut cfg.control.snare_sigmoid.enabled, "кривая вкл").changed();
             d |= sigmoid_knobs(ui, &mut cfg.control.snare_sigmoid);
-            d
-        }
-        ProbeId::RythmSig => {
-            let mut d = ui.checkbox(&mut cfg.control.rythm_sigmoid.enabled, "кривая вкл").changed();
-            d |= sigmoid_knobs(ui, &mut cfg.control.rythm_sigmoid);
             d
         }
         ProbeId::Spectrum => spectral_knobs(ui, cfg, m),
@@ -485,8 +479,8 @@ pub fn spectral_knobs(ui: &mut egui::Ui, cfg: &mut Config, m: &Metrics) -> bool 
         dirty |= ui.add(egui::DragValue::new(&mut s.sms_hi).speed(1.0).prefix("sms hi ")).changed();
     });
     ui.horizontal(|ui| {
-        dirty |= ui.add(egui::DragValue::new(&mut s.fms_smooth_s).speed(0.05).prefix("fms сглаж. ")).changed();
-        dirty |= ui.add(egui::DragValue::new(&mut s.sms_smooth_s).speed(0.1).prefix("sms сглаж. ")).changed();
+        dirty |= ui.add(egui::DragValue::new(&mut s.fms_smooth_s).range(0.0..=30.0).speed(0.05).prefix("fms сглаж. ")).changed();
+        dirty |= ui.add(egui::DragValue::new(&mut s.sms_smooth_s).range(0.0..=30.0).speed(0.1).prefix("sms сглаж. ")).changed();
     });
     ui.weak("fms быстрее, sms тянется. Одна энергия спектра, разное окно.");
     dirty
@@ -532,6 +526,10 @@ fn plot_io(ui: &mut egui::Ui, id: ProbeId, hist: &ProbeHistory, cfg: &Config, vi
             .collect();
         let b = hist.lag.iter().enumerate().map(|(t, v)| [t as f64, *v as f64]).collect();
         (a, b)
+    } else if id == ProbeId::Spectrum {
+        let a = hist.centroid.iter().enumerate().map(|(t, v)| [t as f64, *v as f64]).collect();
+        let b = hist.fms.iter().enumerate().map(|(t, v)| [t as f64, *v as f64]).collect();
+        (a, b)
     } else {
         let a = ins.iter().enumerate().map(|(t, v)| [t as f64, *v as f64]).collect();
         let b = ins
@@ -551,14 +549,8 @@ fn plot_io(ui: &mut egui::Ui, id: ProbeId, hist: &ProbeHistory, cfg: &Config, vi
 
 pub struct ProbeUi<'a> {
     pub slot: &'a mut Option<ProbeId>,
-    pub entered: &'a mut bool,
     pub hist: &'a ProbeHistory,
     pub metrics: &'a Metrics,
-}
-
-fn close_probe(slot: &mut Option<ProbeId>, entered: &mut bool) {
-    *slot = None;
-    *entered = false;
 }
 
 /// Лупа: сверху вход, в центре крутилки, снизу выход. Обычное окно (крестик / Esc).
@@ -567,7 +559,7 @@ pub fn popup(ctx: &egui::Context, ui_state: ProbeUi<'_>, cfg: &mut Config) -> bo
     let (vin, vout) = live(id, ui_state.metrics, cfg);
     let mut dirty = false;
     let mut open = true;
-    let _inner = egui::Window::new(id.title())
+    egui::Window::new(id.title())
         .open(&mut open)
         .collapsible(false)
         .resizable(true)
@@ -579,25 +571,16 @@ pub fn popup(ctx: &egui::Context, ui_state: ProbeUi<'_>, cfg: &mut Config) -> bo
             ui.separator();
             ui.weak("кнопка лупа или ПКМ по блоку. закрыть крестиком или Esc.");
         });
-    if !open || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-        close_probe(ui_state.slot, ui_state.entered);
+    let esc_close = !ctx.wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::Escape));
+    if !open || esc_close {
+        *ui_state.slot = None;
         return dirty;
     }
-    // самозакрытие когда мышь ушла из окна — выкл, пусть висит как обычное
-    // let hovered = _inner.as_ref().is_some_and(|i| i.response.hovered() || i.response.contains_pointer());
-    // if hovered {
-    //     *ui_state.entered = true;
-    // }
-    // let dragging = ctx.input(|i| i.pointer.any_down());
-    // if *ui_state.entered && !hovered && !dragging {
-    //     close_probe(ui_state.slot, ui_state.entered);
-    // }
     dirty
 }
 
-fn node(ui: &mut egui::Ui, title: &str, id: ProbeId, slot: &mut Option<ProbeId>, entered: &mut bool, body: impl FnOnce(&mut egui::Ui) -> bool) -> bool {
+fn node(ui: &mut egui::Ui, title: &str, id: ProbeId, slot: &mut Option<ProbeId>, body: impl FnOnce(&mut egui::Ui) -> bool) -> bool {
     let mut dirty = false;
-    let was = *slot;
     let r = ui.group(|ui| {
         ui.horizontal(|ui| {
             ui.strong(title);
@@ -608,9 +591,6 @@ fn node(ui: &mut egui::Ui, title: &str, id: ProbeId, slot: &mut Option<ProbeId>,
     .response;
     open_on_right_click(&r, id, slot);
     r.on_hover_text("лупа или ПКМ - вход/выход");
-    if *slot == Some(id) && was != Some(id) {
-        *entered = false;
-    }
     dirty
 }
 
@@ -621,7 +601,6 @@ pub fn poster(
     cfg: &mut Config,
     m: &Metrics,
     slot: &mut Option<ProbeId>,
-    entered: &mut bool,
 ) -> bool {
     let mut dirty = false;
     egui::Window::new("Схема тракта")
@@ -632,16 +611,16 @@ pub fn poster(
             ui.weak("Плакат: только смотреть цепочку и крутить. ПКМ по блоку - график входа/выхода.");
             egui::ScrollArea::both().show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    dirty |= node(ui, "1. RMS входа", ProbeId::Corr, slot, entered, |ui| {
+                    dirty |= node(ui, "1. RMS входа", ProbeId::Corr, slot, |ui| {
                         ui.label(format!("{:.4}", m.input_rms));
                         false
                     });
                     ui.label("->");
-                    dirty |= node(ui, "вход x", ProbeId::InputGain, slot, entered, |ui| {
+                    dirty |= node(ui, "вход x", ProbeId::InputGain, slot, |ui| {
                         gain_knobs(ui, &mut cfg.input_gain)
                     });
                     ui.label("->");
-                    dirty |= node(ui, "2. /dsprms", ProbeId::DspRms, slot, entered, |ui| {
+                    dirty |= node(ui, "2. /dsprms", ProbeId::DspRms, slot, |ui| {
                         let mut d = ui.checkbox(&mut cfg.dsp_rmspower, "слать").changed();
                         d |= gain_knobs(ui, &mut cfg.dsp_gain);
                         ui.label(format!("сейчас {:.3}", m.dsp_rms));
@@ -650,11 +629,11 @@ pub fn poster(
                 });
                 ui.label("v  тот же RMS идёт в адаптив и в полосы");
                 ui.horizontal(|ui| {
-                    dirty |= node(ui, "3. масштаб зала", ProbeId::Corr, slot, entered, |ui| {
+                    dirty |= node(ui, "3. масштаб зала", ProbeId::Corr, slot, |ui| {
                         gain_knobs(ui, &mut cfg.control.corr_gain)
                     });
                     ui.label("->");
-                    dirty |= node(ui, "4. инерция", ProbeId::Lag, slot, entered, |ui| {
+                    dirty |= node(ui, "4. инерция", ProbeId::Lag, slot, |ui| {
                         let d = lag_knobs(ui, &mut cfg.control.lag);
                         ui.label(format!("L={:.3}", m.control.lag_value));
                         d
@@ -662,21 +641,27 @@ pub fn poster(
                 });
                 ui.label("v  L правит gain полос и пороги");
                 ui.vertical(|ui| {
-                    dirty |= node(ui, "5a. gain low", ProbeId::GainLow, slot, entered, |ui| {
+                    dirty |= node(ui, "5a. gain low", ProbeId::GainLow, slot, |ui| {
                         gain_knobs(ui, &mut cfg.control.low_gain)
                     });
-                    dirty |= node(ui, "5b. gain mid", ProbeId::GainMid, slot, entered, |ui| {
+                    dirty |= node(ui, "5b. gain mid", ProbeId::GainMid, slot, |ui| {
                         gain_knobs(ui, &mut cfg.control.mid_gain)
                     });
-                    dirty |= node(ui, "5c. gain high", ProbeId::GainHigh, slot, entered, |ui| {
-                        gain_knobs(ui, &mut cfg.control.high_gain)
+                    dirty |= node(ui, "5c. gain high", ProbeId::GainHigh, slot, |ui| {
+                        let mut d = ui.checkbox(&mut cfg.control.use_high_alt, "запасной маппер").changed();
+                        if cfg.control.use_high_alt {
+                            d |= gain_knobs(ui, &mut cfg.control.high_gain_alt);
+                        } else {
+                            d |= gain_knobs(ui, &mut cfg.control.high_gain);
+                        }
+                        d
                     });
                 });
                 ui.separator();
                 ui.vertical(|ui| {
                     for i in 0..3u8 {
                         let name = ["6. low", "6. mid", "6. high"][i as usize];
-                        dirty |= node(ui, name, ProbeId::Band(i), slot, entered, |ui| {
+                        dirty |= node(ui, name, ProbeId::Band(i), slot, |ui| {
                             let live = [m.control.low_gain, m.control.mid_gain, m.control.high_gain][i as usize];
                             band_knobs(ui, cfg, i as usize, cfg.control.enabled, live)
                         });
@@ -685,27 +670,23 @@ pub fn poster(
                 ui.separator();
                 ui.vertical(|ui| {
                     ui.horizontal(|ui| {
-                        dirty |= node(ui, "7. порог kick", ProbeId::KickMap, slot, entered, |ui| {
+                        dirty |= node(ui, "7. порог kick", ProbeId::KickMap, slot, |ui| {
                             gain_knobs(ui, &mut cfg.control.kick_map)
                         });
-                        dirty |= node(ui, "кривая kick", ProbeId::KickSig, slot, entered, |ui| {
-                            sigmoid_knobs(ui, &mut cfg.control.kick_sigmoid)
+                        dirty |= node(ui, "кривая kick", ProbeId::KickSig, slot, |ui| {
+                            let mut d = ui.checkbox(&mut cfg.control.kick_sigmoid.enabled, "кривая вкл").changed();
+                            d |= sigmoid_knobs(ui, &mut cfg.control.kick_sigmoid);
+                            d
                         });
                     });
                     ui.horizontal(|ui| {
-                        dirty |= node(ui, "7. порог snare", ProbeId::SnareMap, slot, entered, |ui| {
+                        dirty |= node(ui, "7. порог snare", ProbeId::SnareMap, slot, |ui| {
                             gain_knobs(ui, &mut cfg.control.snare_map)
                         });
-                        dirty |= node(ui, "кривая snare", ProbeId::SnareSig, slot, entered, |ui| {
-                            sigmoid_knobs(ui, &mut cfg.control.snare_sigmoid)
-                        });
-                    });
-                    ui.horizontal(|ui| {
-                        dirty |= node(ui, "7. порог rythm", ProbeId::RythmMap, slot, entered, |ui| {
-                            gain_knobs(ui, &mut cfg.control.rythm_map)
-                        });
-                        dirty |= node(ui, "кривая rythm", ProbeId::RythmSig, slot, entered, |ui| {
-                            sigmoid_knobs(ui, &mut cfg.control.rythm_sigmoid)
+                        dirty |= node(ui, "кривая snare", ProbeId::SnareSig, slot, |ui| {
+                            let mut d = ui.checkbox(&mut cfg.control.snare_sigmoid.enabled, "кривая вкл").changed();
+                            d |= sigmoid_knobs(ui, &mut cfg.control.snare_sigmoid);
+                            d
                         });
                     });
                 });
@@ -717,4 +698,48 @@ pub fn poster(
             });
         });
     dirty
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn metrics_frame(id: u64, centroid: f32, fms: f32) -> Metrics {
+        let mut m = Metrics::default();
+        m.compute_frame_id = id;
+        m.centroid = centroid;
+        m.fms = fms;
+        m
+    }
+
+    #[test]
+    fn probe_history_stores_fms_deduplicates_and_caps_at_hist() {
+        let mut h = ProbeHistory::new();
+
+        // frame_id == 0 игнорируется, повторный frame_id дедуплицируется.
+        h.push(&metrics_frame(0, 0.1, 0.2));
+        assert!(h.fms.is_empty());
+
+        h.push(&metrics_frame(1, 0.3, 0.42));
+        h.push(&metrics_frame(1, 0.9, 0.99));
+        assert_eq!(h.centroid.len(), 1);
+        assert_eq!(h.fms.len(), 1);
+        assert_eq!(h.fms[0], 0.42);
+
+        // Ограничение длины HIST.
+        for id in 2..=(HIST as u64 + 10) {
+            h.push(&metrics_frame(id, 0.1, id as f32));
+        }
+        assert_eq!(h.fms.len(), HIST);
+        assert_eq!(h.centroid.len(), HIST);
+        assert_eq!(h.fms[0], 11.0);
+        assert_eq!(h.fms[HIST - 1], (HIST + 10) as f32);
+    }
+
+    #[test]
+    fn live_spectrum_returns_centroid_and_fms() {
+        let m = metrics_frame(5, 0.37, 0.81);
+        let cfg = Config::default();
+        assert_eq!(live(ProbeId::Spectrum, &m, &cfg), (0.37, 0.81));
+    }
 }

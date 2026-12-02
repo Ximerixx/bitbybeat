@@ -49,7 +49,6 @@ pub struct App {
     show_osc_channels: bool,
     show_poster: bool,
     probe: Option<ProbeId>,
-    probe_entered: bool,
     probe_hist: ProbeHistory,
 }
 
@@ -89,7 +88,6 @@ impl App {
             show_osc_channels: false,
             show_poster: false,
             probe: None,
-            probe_entered: false,
             probe_hist: ProbeHistory::new(),
         }
     }
@@ -1179,7 +1177,6 @@ impl eframe::App for App {
 
         if let Some(id) = probe_hit {
             self.probe = Some(id);
-            self.probe_entered = false;
         }
         let _ = probe::poster(
             ctx,
@@ -1187,13 +1184,11 @@ impl eframe::App for App {
             &mut self.cfg_edit,
             &m,
             &mut self.probe,
-            &mut self.probe_entered,
         );
         let _ = probe::popup(
             ctx,
             ProbeUi {
                 slot: &mut self.probe,
-                entered: &mut self.probe_entered,
                 hist: &self.probe_hist,
                 metrics: &m,
             },
