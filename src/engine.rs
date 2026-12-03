@@ -6,6 +6,7 @@ use crate::control::Controller;
 use crate::detect::{BeatDetector, CounterBank};
 use crate::dsp::{rms_power, BandBank, Spectrum};
 use crate::diag;
+use crate::neural::NeuralTcnAnalyzer;
 use crate::onset::{MedianParams, MedianPeakDetector, SuperFluxAnalyzer};
 use crate::osc_map::{build_snapshot, AnalysisFrame, TriggerState};
 use crate::shared::{Metrics, Shared, SPECTRUM_DRAW_BINS};
@@ -192,6 +193,7 @@ struct DspPipeline {
     snare_det: BeatDetector,
     rythm_det: BeatDetector,
     superflux: SuperFluxAnalyzer,
+    neural: NeuralTcnAnalyzer,
     sf_kick: MedianPeakDetector,
     sf_snare: MedianPeakDetector,
     sf_rythm: MedianPeakDetector,
@@ -219,6 +221,7 @@ impl DspPipeline {
             snare_det: BeatDetector::default(),
             rythm_det: BeatDetector::default(),
             superflux: SuperFluxAnalyzer::new(sample_rate),
+            neural: NeuralTcnAnalyzer::new(sample_rate),
             sf_kick: MedianPeakDetector::default(),
             sf_snare: MedianPeakDetector::default(),
             sf_rythm: MedianPeakDetector::default(),
@@ -246,6 +249,8 @@ impl DspPipeline {
         self.rythm_det = BeatDetector::default();
         self.superflux.set_sample_rate(sample_rate);
         self.superflux.reset();
+        self.neural.set_sample_rate(sample_rate);
+        self.neural.reset();
         self.sf_kick.reset();
         self.sf_snare.reset();
         self.sf_rythm.reset();
@@ -440,6 +445,7 @@ impl DspPipeline {
         }
 
         self.superflux.set_sample_rate(sample_rate);
+        self.neural.set_sample_rate(sample_rate);
         let hop_dt = HOP_SIZE as f32 / sample_rate.max(1.0);
         let peak_decay = (-hop_dt / 3.0).exp();
         let env_decay = (-hop_dt / 0.12).exp();
@@ -585,9 +591,35 @@ impl DspPipeline {
                         ],
                     )
                 }
+                DetectorMode::NeuralTcn => {
+                    let probs = self.neural.process_hop(&hop_buf);
+                    let mut n_kd = kd.clone();
+                    let mut n_sd = sd.clone();
+                    let mut n_rd = rd.clone();
+                    n_kd.threshold = cfg.detection.neural_thresh[0].clamp(0.10, 0.95);
+                    n_sd.threshold = cfg.detection.neural_thresh[1].clamp(0.10, 0.95);
+                    n_rd.threshold = cfg.detection.neural_thresh[2].clamp(0.10, 0.95);
+                    let k_in = if silenced { 0.0 } else { probs.kick };
+                    let s_in = if silenced { 0.0 } else { probs.snare };
+                    let r_in = if silenced { 0.0 } else { probs.rythm };
+                    let k = self.kick_det.process(k_in, &n_kd, hop_dt);
+                    let s = self.snare_det.process(s_in, &n_sd, hop_dt);
+                    let r = self.rythm_det.process(r_in, &n_rd, hop_dt);
+                    (
+                        k,
+                        s,
+                        r,
+                        [probs.kick, probs.snare, probs.rythm],
+                        [n_kd.threshold, n_sd.threshold, n_rd.threshold],
+                    )
+                }
             };
 
-            let combined_odf = 0.65 * sf.kick_odf + 0.35 * sf.rythm_odf;
+            let combined_odf = if cfg.detection.mode == DetectorMode::NeuralTcn {
+                0.65 * det_val[0] + 0.35 * det_val[2]
+            } else {
+                0.65 * sf.kick_odf + 0.35 * sf.rythm_odf
+            };
             self.bpm_tracker
                 .step(combined_odf, kick.1 > 0.5, hop_dt, silenced);
 

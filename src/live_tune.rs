@@ -6,7 +6,8 @@
 //! и `(alpha, floor)` для `SuperFlux` (а также `pregain` для `ClassicRms`).
 
 use crate::calib::sim::{extract_hop_features, percentile, SIM_HOP_SIZE};
-use crate::config::{Config, DetectorCfg};
+use crate::config::{Config, DetectorCfg, DetectorMode};
+use crate::detect::BeatDetector;
 use crate::dsp::rms_power;
 use crate::onset::{MedianParams, MedianPeakDetector};
 use realfft::RealFftPlanner;
@@ -88,6 +89,50 @@ fn tune_odf_channel(
         }
     }
     (alpha, floor)
+}
+
+/// Подобрать порог вероятности `NeuralTcn` (`0.22..0.88`) по целевой плотности срабатываний.
+fn tune_neural_channel(
+    probs: &[f32],
+    retrigger_s: f32,
+    hop_dt: f32,
+    dur_s: f32,
+    target_rate_lo: f32,
+    target_rate_hi: f32,
+) -> f32 {
+    if probs.is_empty() {
+        return 0.55;
+    }
+    let p98 = percentile(probs, 0.98);
+    let mut thr = (p98 * 0.62).clamp(0.25, 0.80);
+    for _ in 0..8 {
+        let mut det = BeatDetector::default();
+        let dcfg = DetectorCfg {
+            name: String::new(),
+            threshold: thr,
+            retrigger_s,
+            active: true,
+            hysteresis_enabled: true,
+            hysteresis: 0.08,
+            trigger_hold_enabled: false,
+            trigger_hold_s: 0.0,
+        };
+        let mut hits = 0usize;
+        for &p in probs {
+            if det.process(p, &dcfg, hop_dt).1 > 0.5 {
+                hits += 1;
+            }
+        }
+        let rate = hits as f32 / dur_s.max(1.0);
+        if rate > target_rate_hi && thr < 0.88 {
+            thr = (thr + 0.06).min(0.88);
+        } else if rate < target_rate_lo && thr > 0.22 {
+            thr = (thr - 0.05).max(0.22);
+        } else {
+            break;
+        }
+    }
+    thr
 }
 
 /// Оценить преобладающую верхнюю границу бочки (в Гц) на самых энергичных НЧ-хопах.
@@ -223,7 +268,16 @@ pub fn analyze_live_window(raw_mono: &[f32], sr: f32, current_cfg: &Config) -> L
     next.detection.rythm_alpha = ra;
     next.detection.rythm_floor = rfl;
 
-    // 5. Подстройка pregain полос для ClassicRms (если пользователь в классике)
+    // 5. Подстройка порогов вероятности для NeuralTcn
+    let nn_k: Vec<f32> = feats.iter().map(|f| f.nn_kick).collect();
+    let nn_s: Vec<f32> = feats.iter().map(|f| f.nn_snare).collect();
+    let nn_r: Vec<f32> = feats.iter().map(|f| f.nn_rythm).collect();
+    let nk_thr = tune_neural_channel(&nn_k, k_rt, hop_dt, dur_s, 0.4, 3.6);
+    let ns_thr = tune_neural_channel(&nn_s, s_rt, hop_dt, dur_s, 0.3, 3.4);
+    let nr_thr = tune_neural_channel(&nn_r, r_rt, hop_dt, dur_s, 0.8, 7.5);
+    next.detection.neural_thresh = [nk_thr, ns_thr, nr_thr];
+
+    // 6. Подстройка pregain полос для ClassicRms (если пользователь в классике)
     let low_p90 = percentile(&feats.iter().map(|f| f.band_raw_rms[0]).collect::<Vec<_>>(), 0.90).max(1e-4);
     let high_p90 = percentile(&feats.iter().map(|f| f.band_raw_rms[2]).collect::<Vec<_>>(), 0.90).max(1e-4);
     if let Some(b0) = next.bands.get_mut(0) {
@@ -233,10 +287,16 @@ pub fn analyze_live_window(raw_mono: &[f32], sr: f32, current_cfg: &Config) -> L
         b2.pregain = (0.42 / high_p90).clamp(0.5, 12.0);
     }
 
-    let summary = format!(
-        "gain {:.2}→{:.2}x | gate {:.0} дБ | kick до {:.0} Гц α={:.1} | snare α={:.1}",
-        old_gain, new_gain, next.detection.silence_gate_db, next.detection.kick_hi_hz, ka, sa
-    );
+    let summary = match next.detection.mode {
+        DetectorMode::NeuralTcn => format!(
+            "gain {:.2}→{:.2}x | gate {:.0} дБ | TCN P={:.2}/{:.2}/{:.2}",
+            old_gain, new_gain, next.detection.silence_gate_db, nk_thr, ns_thr, nr_thr
+        ),
+        _ => format!(
+            "gain {:.2}→{:.2}x | gate {:.0} дБ | kick до {:.0} Гц α={:.1} | snare α={:.1}",
+            old_gain, new_gain, next.detection.silence_gate_db, next.detection.kick_hi_hz, ka, sa
+        ),
+    };
     LiveTuneOutcome {
         updated: Some(next),
         summary,
