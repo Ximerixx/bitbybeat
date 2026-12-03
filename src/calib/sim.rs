@@ -100,7 +100,11 @@ pub fn extract_hop_features(mono: &[f32], sr: f32, cfg: &Config) -> Vec<HopFeatu
 
         let (raw_brms, _) = bank.process_frame(&hop_buf, &unit_bands, [1.0; 3], false, hop_dt);
         spectrum.push_block(&hop_buf);
-        let sf = superflux.process_hop(&hop_buf, cfg.detection.kick_hi_hz);
+        let sf = superflux.process_hop_ex(
+            &hop_buf,
+            cfg.detection.kick_hi_hz,
+            cfg.detection.hpss_whitening,
+        );
 
         flux_peak = (flux_peak * peak_decay).max(spectrum.flux).max(1e-6);
         let flux_norm = (spectrum.flux / flux_peak).clamp(0.0, 1.0);

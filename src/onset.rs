@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 pub const SUPERFLUX_FFT_SIZE: usize = 2048;
 const SUPERFLUX_LAG_HOPS: usize = 2;
+const HPSS_TIME_HOPS: usize = 7;
 const LOG_GAMMA: f32 = 4.0;
 const NUM_LOG_BANDS: usize = 36;
 
@@ -34,7 +35,12 @@ pub struct SuperFluxAnalyzer {
     scratch_in: Vec<f32>,
     scratch_out: Vec<realfft::num_complex::Complex<f32>>,
     cur_mag: Vec<f32>,
+    perc_mag: Vec<f32>,
     cur_log: Vec<f32>,
+    /// Кольцо последних `HPSS_TIME_HOPS` спектров магнитуд (для каузальной временной медианы HPSS).
+    mag_history: VecDeque<Vec<f32>>,
+    /// Медленная EMA магнитуды для спектрального отбеливания (Spectral Whitening).
+    ema_mag: Vec<f32>,
     /// Кольцо последних `SUPERFLUX_LAG_HOPS` лог-спектров (для max-фильтра с лагом).
     log_history: VecDeque<Vec<f32>>,
     /// 36 лог-полос `(bin_lo, bin_hi)` от 35 Гц до 16 кГц для сбалансированного `rythm` SuperFlux.
@@ -55,6 +61,10 @@ impl SuperFluxAnalyzer {
         for _ in 0..SUPERFLUX_LAG_HOPS {
             log_history.push_back(vec![0.0f32; n_bins]);
         }
+        let mut mag_history = VecDeque::with_capacity(HPSS_TIME_HOPS + 1);
+        for _ in 0..HPSS_TIME_HOPS {
+            mag_history.push_back(vec![0.0f32; n_bins]);
+        }
         let log_bands = build_log_bands(sample_rate, size, NUM_LOG_BANDS, 35.0, 16_000.0);
         Self {
             fft,
@@ -65,7 +75,10 @@ impl SuperFluxAnalyzer {
             scratch_in: vec![0.0; size],
             scratch_out,
             cur_mag: vec![0.0; n_bins],
+            perc_mag: vec![0.0; n_bins],
             cur_log: vec![0.0; n_bins],
+            mag_history,
+            ema_mag: vec![0.25; n_bins],
             log_history,
             log_bands,
         }
@@ -81,13 +94,22 @@ impl SuperFluxAnalyzer {
 
     pub fn reset(&mut self) {
         self.ring.fill(0.0);
+        self.ema_mag.fill(0.25);
+        for h in &mut self.mag_history {
+            h.fill(0.0);
+        }
         for h in &mut self.log_history {
             h.fill(0.0);
         }
     }
 
-    /// Обработать очередной фиксированный хоп (обычно 256 сэмплов) и вернуть `(kick, snare, rythm)` ODF.
-    pub fn process_hop(&mut self, hop: &[f32], kick_hi_hz: f32) -> OnsetFeatures {
+    /// Обработать хоп с опциональным каузальным HPSS (Fitzgerald 2010) + Spectral Whitening.
+    pub fn process_hop_ex(
+        &mut self,
+        hop: &[f32],
+        kick_hi_hz: f32,
+        use_hpss_whitening: bool,
+    ) -> OnsetFeatures {
         if hop.is_empty() {
             return OnsetFeatures::default();
         }
@@ -112,7 +134,52 @@ impl SuperFluxAnalyzer {
         for (k, c) in self.scratch_out.iter().enumerate() {
             let m = c.norm() * mag_scale;
             self.cur_mag[k] = m;
-            self.cur_log[k] = (1.0 + LOG_GAMMA * m).ln();
+        }
+
+        if use_hpss_whitening {
+            // Сдвигаем историю магнитуд (6 прошлых + текущий кадр = 7 кадров ≈ 37 мс)
+            if let Some(mut recycled) = self.mag_history.pop_front() {
+                recycled.copy_from_slice(&self.cur_mag);
+                self.mag_history.push_back(recycled);
+            }
+            for k in 0..n_bins {
+                // Временная медиана по 7 последним хопам (тянущийся гармонический фон H)
+                let mut t_win = [0.0f32; HPSS_TIME_HOPS];
+                for (t_idx, frame) in self.mag_history.iter().enumerate().take(HPSS_TIME_HOPS) {
+                    t_win[t_idx] = frame[k];
+                }
+                let h_est = median7(t_win);
+
+                // Мягкая маска Винера: на СЧ/ВЧ используем частотную медиану ±2 бина, на НЧ — локальную ширину.
+                let p_est = if k >= 10 {
+                    let mut f_win = [0.0f32; 5];
+                    for (off, slot) in (-2isize..=2).zip(f_win.iter_mut()) {
+                        let idx = (k as isize + off).clamp(0, (n_bins - 1) as isize) as usize;
+                        *slot = self.cur_mag[idx];
+                    }
+                    f_win.sort_by(f32::total_cmp);
+                    f_win[2]
+                } else {
+                    self.cur_mag[k]
+                };
+                let p2 = p_est * p_est;
+                let h2 = (h_est * 1.15) * (h_est * 1.15);
+                let wiener = p2 / (p2 + h2 + 1e-4);
+                self.perc_mag[k] = self.cur_mag[k] * wiener;
+
+                // Spectral Whitening (ограниченный коэфф. 0.45..1.8) + логарифмическое сжатие ДО вычитания H
+                self.ema_mag[k] = self.ema_mag[k] * 0.995 + self.cur_mag[k] * 0.005;
+                let w_gain = (0.35 / self.ema_mag[k].max(0.20)).clamp(0.45, 1.8);
+                let cur_lw = (1.0 + LOG_GAMMA * self.cur_mag[k] * w_gain).ln();
+                let h_lw = (1.0 + LOG_GAMMA * h_est * w_gain).ln();
+                // Подавление гармонического фона в лог-шкале (без взрыва мелкой ряби около 0!)
+                self.cur_log[k] = (cur_lw - 0.55 * h_lw).max(0.0);
+            }
+        } else {
+            self.perc_mag.copy_from_slice(&self.cur_mag);
+            for k in 0..n_bins {
+                self.cur_log[k] = (1.0 + LOG_GAMMA * self.cur_mag[k]).ln();
+            }
         }
 
         let bin_hz = self.sample_rate / self.size as f32;
@@ -152,12 +219,13 @@ impl SuperFluxAnalyzer {
         }
         sf_rythm /= self.log_bands.len().max(1) as f32;
 
-        // Spectral Flatness (Wiener entropy) в полосе пружины малого барабана 1.2..4.8 кГц
+        // Spectral Flatness (Wiener entropy) и Parseval RMS по `perc_mag` (при HPSS — только ударная часть!)
+        let spec = &self.perc_mag;
         let band_sfm = |lo: usize, hi: usize| -> f32 {
             let mut ln_s = 0.0f32;
             let mut lin_s = 0.0f32;
             let cnt = (hi - lo + 1) as f32;
-            for &m in &self.cur_mag[lo..=hi] {
+            for &m in &spec[lo..=hi] {
                 ln_s += (m + 1e-6).ln();
                 lin_s += m + 1e-6;
             }
@@ -168,7 +236,7 @@ impl SuperFluxAnalyzer {
 
         // Parseval RMS-энергия по полосам (`sqrt(sum(m^2))`): не зависит от числа бинов в полосе!
         let band_rms = |lo: usize, hi: usize| -> f32 {
-            self.cur_mag[lo..=hi]
+            spec[lo..=hi]
                 .iter()
                 .map(|&m| m * m)
                 .sum::<f32>()
@@ -209,6 +277,24 @@ impl SuperFluxAnalyzer {
             rythm_odf: sf_rythm,
         }
     }
+}
+
+#[inline(always)]
+fn median7(mut v: [f32; 7]) -> f32 {
+    macro_rules! sw {
+        ($a:expr, $b:expr) => {
+            if v[$a] > v[$b] {
+                v.swap($a, $b);
+            }
+        };
+    }
+    sw!(0, 6); sw!(2, 3); sw!(4, 5);
+    sw!(0, 2); sw!(1, 4); sw!(3, 6);
+    sw!(0, 1); sw!(2, 5); sw!(3, 4);
+    sw!(1, 2); sw!(4, 6);
+    sw!(2, 3); sw!(4, 5);
+    sw!(1, 2); sw!(3, 4); sw!(5, 6);
+    v[3]
 }
 
 fn build_log_bands(sr: f32, fft_size: usize, n_bands: usize, f_lo: f32, f_hi: f32) -> Vec<(usize, usize)> {
@@ -391,7 +477,7 @@ mod tests {
         let dcfg = test_det(0.12);
         let mut hits = Vec::new();
         for (h, chunk) in audio.chunks_exact(hop).enumerate() {
-            let feat = sf.process_hop(chunk, 145.0);
+            let feat = sf.process_hop_ex(chunk, 145.0, false);
             let (_, trig) = det.process(
                 feat.kick_odf,
                 MedianParams { alpha: 2.2, floor: 0.06, window_s: 0.65 },
@@ -466,7 +552,7 @@ mod tests {
         let dcfg = test_det(0.14);
         let mut hits = Vec::new();
         for (h, chunk) in audio.chunks_exact(hop).enumerate() {
-            let feat = sf.process_hop(chunk, 145.0);
+            let feat = sf.process_hop_ex(chunk, 145.0, false);
             let (_, trig) = det.process(
                 feat.snare_odf,
                 MedianParams { alpha: 2.5, floor: 0.06, window_s: 0.65 },
@@ -552,7 +638,7 @@ mod tests {
         let mut k_hits = Vec::new();
         let mut s_hits = Vec::new();
         for (h, chunk) in audio.chunks_exact(hop).enumerate() {
-            let feat = sf.process_hop(chunk, 145.0);
+            let feat = sf.process_hop_ex(chunk, 145.0, false);
             let t = h as f32 * hop_dt;
             let (_, kt) = k_det.process(
                 feat.kick_odf,
@@ -579,5 +665,53 @@ mod tests {
         assert_eq!(s_hits.len(), 2, "snare bled into kick or missed: {s_hits:?}");
         assert!(k_hits.iter().all(|&t| t < 1.3), "kick fired on snare: {k_hits:?}");
         assert!(s_hits.iter().all(|&t| t > 1.6), "snare fired on kick: {s_hits:?}");
+    }
+
+    #[test]
+    fn hpss_whitening_isolates_drums_over_sustained_saw_bass() {
+        let sr = 48_000.0f32;
+        let hop = 256usize;
+        let hop_dt = hop as f32 / sr;
+        let total = (sr * 3.0) as usize;
+        let mut audio = vec![0.0f32; total];
+        // Плотный гармонический бас (55 Гц + 110 Гц + 165 Гц)
+        for (i, s) in audio.iter_mut().enumerate() {
+            let t = i as f32 / sr;
+            *s = 0.25 * (2.0 * PI * 55.0 * t).sin()
+                + 0.14 * (2.0 * PI * 110.0 * t).sin()
+                + 0.08 * (2.0 * PI * 165.0 * t).sin();
+        }
+        let kick_times = [0.6f32, 1.2, 1.8, 2.4];
+        for &kt in &kick_times {
+            let start = (kt * sr) as usize;
+            let mut ph = 0.0f32;
+            for i in 0..(0.15 * sr) as usize {
+                let t = i as f32 / sr;
+                let f = 46.0 + 100.0 * (-t / 0.025).exp();
+                ph += 2.0 * PI * f / sr;
+                audio[start + i] += ph.sin() * (-t / 0.06).exp() * 0.65;
+            }
+        }
+        let mut sf = SuperFluxAnalyzer::new(sr);
+        let mut det = MedianPeakDetector::default();
+        let dcfg = test_det(0.14);
+        let mut hits = Vec::new();
+        for (h, chunk) in audio.chunks_exact(hop).enumerate() {
+            let feat = sf.process_hop_ex(chunk, 145.0, true);
+            let (_, tr) = det.process(
+                feat.kick_odf,
+                MedianParams { alpha: 2.0, floor: 0.05, window_s: 0.65 },
+                &dcfg,
+                hop_dt,
+                false,
+            );
+            if tr > 0.5 {
+                hits.push(h as f32 * hop_dt);
+            }
+        }
+        for &kt in &kick_times {
+            assert!(hits.iter().any(|&h| (h - kt).abs() < 0.06), "missed kick at {kt}s: {hits:?}");
+        }
+        assert!(hits.len() <= kick_times.len() + 1, "false positives: {hits:?}");
     }
 }

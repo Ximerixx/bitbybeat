@@ -1213,6 +1213,8 @@ impl eframe::App for App {
                                     .prefix("окно ")
                                     .suffix(" с"),
                             );
+                            ui.checkbox(&mut det_cfg.hpss_whitening, "HPSS+отбел.")
+                                .on_hover_text("каузальное отделение ударных от тянущихся басов/синтов (HPSS) + спектральное отбеливание");
                         }
                     });
                     let mut trigger_live_tune = false;
