@@ -120,9 +120,9 @@ impl SuperFluxAnalyzer {
 
         let kick_hi = kick_hi_hz.clamp(95.0, 320.0);
         let b_kick = (bin_of(36.0), bin_of(kick_hi));
-        let b_sbody = (bin_of(175.0), bin_of(430.0));
-        let b_ssnap = (bin_of(1300.0), bin_of(5800.0));
-        let b_hat = (bin_of(7500.0), bin_of(15_500.0));
+        let b_sbody = (bin_of(175.0), bin_of(460.0));
+        let b_ssnap = (bin_of(1200.0), bin_of(4800.0));
+        let b_hat = (bin_of(6200.0), bin_of(15_500.0));
         let b_mid = (bin_of((kick_hi + 45.0).max(200.0)), bin_of(2000.0));
 
         // Берём задержанный на `SUPERFLUX_LAG_HOPS` кадр из истории + max-фильтр ±1 бин (Böck & Widmer 2013)
@@ -152,15 +152,19 @@ impl SuperFluxAnalyzer {
         }
         sf_rythm /= self.log_bands.len().max(1) as f32;
 
-        // Spectral Flatness (Wiener entropy) в полосе пружины малого барабана 1.3..5.8 кГц
-        let mut ln_sum = 0.0f32;
-        let mut lin_sum = 0.0f32;
-        let snap_cnt = (b_ssnap.1 - b_ssnap.0 + 1) as f32;
-        for &m in &self.cur_mag[b_ssnap.0..=b_ssnap.1] {
-            ln_sum += (m + 1e-6).ln();
-            lin_sum += m + 1e-6;
-        }
-        let sfm = ((ln_sum / snap_cnt).exp() / (lin_sum / snap_cnt)).clamp(0.0, 1.0);
+        // Spectral Flatness (Wiener entropy) в полосе пружины малого барабана 1.2..4.8 кГц
+        let band_sfm = |lo: usize, hi: usize| -> f32 {
+            let mut ln_s = 0.0f32;
+            let mut lin_s = 0.0f32;
+            let cnt = (hi - lo + 1) as f32;
+            for &m in &self.cur_mag[lo..=hi] {
+                ln_s += (m + 1e-6).ln();
+                lin_s += m + 1e-6;
+            }
+            ((ln_s / cnt).exp() / (lin_s / cnt)).clamp(0.0, 1.0)
+        };
+        let sfm = band_sfm(b_ssnap.0, b_ssnap.1);
+        let low_sfm = band_sfm(b_kick.0, b_kick.1);
 
         // Parseval RMS-энергия по полосам (`sqrt(sum(m^2))`): не зависит от числа бинов в полосе!
         let band_rms = |lo: usize, hi: usize| -> f32 {
@@ -171,21 +175,24 @@ impl SuperFluxAnalyzer {
                 .sqrt()
         };
         let e_low = band_rms(b_kick.0, b_kick.1);
+        let e_sbody = band_rms(b_sbody.0, b_sbody.1);
         let e_mid = band_rms(b_mid.0, b_mid.1);
         let e_snap = band_rms(b_ssnap.0, b_ssnap.1);
         let e_hat = band_rms(b_hat.0, b_hat.1);
 
-        // Kick ODF: НЧ SuperFlux × доминирование низа (Parseval RMS) × мягкий энергетический гейт.
-        // Изолированный снейр (e_snap, e_mid >> e_low) давится >25x, а одновременный kick+snare проходит свободно.
+        // Kick ODF: НЧ SuperFlux × доминирование низа (Parseval RMS) × широкополосность пинка (low_sfm) × мягкий гейт.
+        // Изолированный снейр (e_snap, e_mid >> e_low) давится >25x, тональные ноты баса приглушаются,
+        // а ударная бочка (pitch-sweep) и одновременный kick+snare проходят свободно.
         let low_dom = (e_low / (e_low + e_mid * 0.65 + e_snap * 0.70 + 1e-4)).powi(2);
         let low_gate = e_low / (e_low + 0.12);
-        let kick_odf = sf_kick * low_dom * low_gate;
+        let kick_odf = sf_kick * low_dom * low_gate * (0.45 + 0.55 * low_sfm);
 
-        // Snare ODF: пружина × Spectral Flatness (+ тело только при реальной пружине) × анти-хайхэт × анти-кик.
+        // Snare ODF: пружина × Spectral Flatness (+ тело при наличии пружины) × анти-хайхэт (с учётом тела) × анти-кик.
         let snap_gate = e_snap / (e_snap + 0.10);
-        let hat_reject = (e_snap / (e_snap + e_hat * 1.15 + 1e-4)).powf(1.5);
+        let snare_e = e_snap + 0.75 * e_sbody;
+        let hat_reject = (snare_e / (snare_e + e_hat * 1.35 + 1e-4)).powf(1.45);
         let kick_reject = (e_snap / (e_snap + e_low * 0.18 + 1e-4)).clamp(0.04, 1.0);
-        let snare_odf = (sf_ssnap * (0.30 + 0.70 * sfm) + 0.30 * sf_sbody * snap_gate)
+        let snare_odf = (sf_ssnap * (0.30 + 0.70 * sfm) + 0.32 * sf_sbody * snap_gate)
             * hat_reject
             * kick_reject
             * snap_gate;

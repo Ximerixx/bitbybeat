@@ -910,7 +910,7 @@ pub fn calibrate_from_recording(
             medians[i] = *m;
         }
 
-        let alphas = [1.2f32, 1.6, 2.0, 2.5, 3.1, 3.8, 4.6];
+        let alphas = [1.1f32, 1.4, 1.8, 2.3, 2.9, 3.6, 4.5, 5.6];
         let floor_fracs = [0.06f32, 0.14, 0.24, 0.36, 0.50, 0.65];
         let rts = [min_rt, (min_rt + 0.045).min(0.24), (min_rt + 0.09).min(0.30)];
 
