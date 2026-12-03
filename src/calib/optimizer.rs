@@ -1005,8 +1005,8 @@ pub fn calibrate_from_recording(
         let mut best_f = -1.0f32;
         let mut best_t = 0.55f32;
         let mut thrs = vec![0.55f32; probs.len()];
-        for ti in 0..15 {
-            let t = 0.25 + 0.65 * (ti as f32 / 14.0);
+        for ti in 0..20 {
+            let t = 0.12 + 0.78 * (ti as f32 / 19.0);
             thrs.fill(t);
             let hits = sim_single_detector(
                 probs,
@@ -1015,7 +1015,7 @@ pub fn calibrate_from_recording(
                 SingleDetParams {
                     retrigger_s: min_rt,
                     hyst_on: true,
-                    hyst: 0.08,
+                    hyst: (t * 0.25).min(0.08),
                     hop_dt,
                     body_dur_s: manifest.body_duration_s,
                 },
@@ -1042,8 +1042,6 @@ pub fn calibrate_from_recording(
     for (idx, rt) in [(0usize, nn_k_rt), (1, nn_s_rt), (2, nn_r_rt)] {
         if let Some(d) = nn_cfg.detectors.get_mut(idx) {
             d.retrigger_s = rt;
-            d.hysteresis_enabled = true;
-            d.hysteresis = 0.08;
         }
     }
     let nn_score = evaluate_all(&feats, srf, &nn_cfg, manifest, body_start_s, stretch);

@@ -113,7 +113,7 @@ fn tune_neural_channel(
             retrigger_s,
             active: true,
             hysteresis_enabled: true,
-            hysteresis: 0.08,
+            hysteresis: (thr * 0.25).min(0.08),
             trigger_hold_enabled: false,
             trigger_hold_s: 0.0,
         };

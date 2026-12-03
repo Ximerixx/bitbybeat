@@ -1302,8 +1302,8 @@ impl eframe::App for App {
                                 .on_hover_text("минимальный порог ODF в тихих местах");
                         } else if is_nn {
                             let p_thr = &mut self.cfg_edit.detection.neural_thresh[idx.min(2)];
-                            ui.add(egui::DragValue::new(p_thr).range(0.15..=0.95).speed(0.01).prefix("порог P "))
-                                .on_hover_text("порог вероятности TCN (0.15..0.95)");
+                            ui.add(egui::DragValue::new(p_thr).range(0.10..=0.95).speed(0.01).prefix("порог P "))
+                                .on_hover_text("порог вероятности TCN (0.10..0.95)");
                         } else {
                             ui.add_enabled(manual, egui::DragValue::new(&mut d.threshold).range(0.0..=100.0).speed(0.01).prefix("порог "))
                                 .on_hover_text(if idx == 2 {

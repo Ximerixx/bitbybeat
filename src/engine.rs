@@ -242,6 +242,17 @@ impl DspPipeline {
         }
     }
 
+    fn reset_detectors_on_mode_change(&mut self) {
+        self.kick_det = BeatDetector::default();
+        self.snare_det = BeatDetector::default();
+        self.rythm_det = BeatDetector::default();
+        self.superflux.reset();
+        self.neural.reset();
+        self.sf_kick.reset();
+        self.sf_snare.reset();
+        self.sf_rythm.reset();
+    }
+
     fn reset_on_audio_restart(&mut self, bands: &[crate::config::BandCfg], sample_rate: f32) {
         self.band_bank.redesign(bands, sample_rate);
         self.kick_det = BeatDetector::default();
@@ -596,9 +607,18 @@ impl DspPipeline {
                     let mut n_kd = kd.clone();
                     let mut n_sd = sd.clone();
                     let mut n_rd = rd.clone();
-                    n_kd.threshold = cfg.detection.neural_thresh[0].clamp(0.10, 0.95);
-                    n_sd.threshold = cfg.detection.neural_thresh[1].clamp(0.10, 0.95);
-                    n_rd.threshold = cfg.detection.neural_thresh[2].clamp(0.10, 0.95);
+                    // Адаптивный вероятностный гистерезис (25% от порога, но не выше 0.08):
+                    // независим от шкалы Classic RMS и гарантирует отсутствие залипания даже при низком пороге P.
+                    for (det, thr) in [
+                        (&mut n_kd, cfg.detection.neural_thresh[0]),
+                        (&mut n_sd, cfg.detection.neural_thresh[1]),
+                        (&mut n_rd, cfg.detection.neural_thresh[2]),
+                    ] {
+                        let t = thr.clamp(0.10, 0.95);
+                        det.threshold = t;
+                        det.hysteresis_enabled = true;
+                        det.hysteresis = (t * 0.25).min(0.08);
+                    }
                     let k_in = if silenced { 0.0 } else { probs.kick };
                     let s_in = if silenced { 0.0 } else { probs.snare };
                     let r_in = if silenced { 0.0 } else { probs.rythm };
@@ -769,6 +789,7 @@ fn run(shared: Arc<Shared>) {
     let mut pipeline = DspPipeline::new(&cfg0.bands, sample_rate);
     let mut last_cfg_version = shared.config.version();
     let mut last_filter_key = band_filter_key(&cfg0.bands, sample_rate);
+    let mut last_det_mode = (cfg0.detection.mode, cfg0.detection.hpss_whitening);
     let mut trigger_state = TriggerState::default();
     let mut frame_id: u64 = 0;
 
@@ -813,6 +834,12 @@ fn run(shared: Arc<Shared>) {
                 pipeline.band_bank.redesign(&cfg.bands, sample_rate);
                 last_filter_key = filter_key;
                 diag::debug("engine", format!("config v{cfg_version}: band_bank redesign"));
+            }
+            let det_mode = (cfg.detection.mode, cfg.detection.hpss_whitening);
+            if det_mode != last_det_mode {
+                pipeline.reset_detectors_on_mode_change();
+                last_det_mode = det_mode;
+                diag::debug("engine", format!("config v{cfg_version}: detector mode/hpss reset"));
             }
             last_cfg_version = cfg_version;
         }
@@ -1308,5 +1335,109 @@ mod tests {
             resolve_preferred_input(&with_pulse, &sources, true),
             (None, Some("custom.source".into()))
         );
+    }
+
+    #[test]
+    fn calibration_applies_to_all_three_detector_modes_in_live_pipeline() {
+        use crate::calib::chirp::PreambleStyle;
+        use crate::calib::manifest::{CALIB_SAMPLE_RATE, PREAMBLE_DURATION_S};
+        use crate::calib::optimizer::{calibrate_from_recording, evaluate_channel, CalibMode};
+        use crate::calib::synth::generate_quick_check;
+
+        let (clean, manifest) = generate_quick_check(PreambleStyle::FullTech);
+        let sr = CALIB_SAMPLE_RATE;
+        let srf = sr as f32;
+        // Ослабляем сигнал (-12 дБ) — как тихий возврат с микшера
+        let recorded: Vec<f32> = clean.iter().map(|&s| s * 0.25).collect();
+
+        let res = calibrate_from_recording(
+            &recorded,
+            sr,
+            &crate::config::Config::default(),
+            CalibMode::MixerLine,
+            Some(&manifest),
+            std::path::Path::new("calib_tracks"),
+        )
+        .expect("calibration must succeed");
+
+        let mut cfg = res.calibrated_config;
+        // Проверяем, что калибровка заполнила параметры всех трёх режимов
+        assert!(cfg.input_gain.gain > 2.5, "input_gain={}", cfg.input_gain.gain);
+        assert!(cfg.detection.kick_alpha >= 1.0 && cfg.detection.snare_alpha >= 1.0);
+        for &p in &cfg.detection.neural_thresh {
+            assert!((0.10..=0.95).contains(&p), "bad neural_thresh {p}");
+        }
+
+        // Прогоняем настоящий DspPipeline::step_tick в каждом из 3 режимов подряд на одном пайплайне
+        let mut pipe = DspPipeline::new(&cfg.bands, srf);
+        let hop_dt = HOP_SIZE as f32 / srf;
+        for d in &mut cfg.detectors {
+            d.trigger_hold_enabled = false;
+        }
+
+        for mode in [
+            DetectorMode::ClassicRms,
+            DetectorMode::TransientSuperFlux,
+            DetectorMode::NeuralTcn,
+        ] {
+            cfg.detection.mode = mode;
+            pipe.reset_detectors_on_mode_change();
+            pipe.band_bank.redesign(&cfg.bands, srf);
+            pipe.controller = Controller::default();
+            pipe.accum.clear();
+
+            let mut k_hits = Vec::new();
+            let mut s_hits = Vec::new();
+            for (h, chunk) in recorded.chunks_exact(HOP_SIZE).enumerate() {
+                let out = pipe.step_tick(&cfg, chunk, true, srf, hop_dt);
+                let rel_t = (h as f32 + 0.5) * hop_dt - PREAMBLE_DURATION_S;
+                if rel_t >= -0.05 && rel_t <= manifest.body_duration_s + 0.05 {
+                    if out.kick.1 > 0.5 {
+                        k_hits.push(rel_t);
+                    }
+                    if out.snare.1 > 0.5 {
+                        s_hits.push(rel_t);
+                    }
+                }
+            }
+
+            let ks = evaluate_channel(&k_hits, &manifest.kicks, &manifest.traps, &[]);
+            let ss = evaluate_channel(&s_hits, &manifest.snares, &manifest.traps, &[]);
+
+            // Сравниваем живой DspPipeline напрямую с симулятором калибровки — они должны совпадать!
+            let sim_feats = crate::calib::sim::extract_hop_features(&recorded, srf, &cfg);
+            let sim = crate::calib::sim::simulate_detectors(&sim_feats, srf, &cfg);
+            let to_rel = |ts: &[f32]| -> Vec<f32> {
+                ts.iter()
+                    .map(|&t| t - PREAMBLE_DURATION_S)
+                    .filter(|&t| t >= -0.05 && t <= manifest.body_duration_s + 0.05)
+                    .collect()
+            };
+            let sim_ks = evaluate_channel(&to_rel(&sim.kick_times), &manifest.kicks, &manifest.traps, &[]);
+            let sim_ss = evaluate_channel(&to_rel(&sim.snare_times), &manifest.snares, &manifest.traps, &[]);
+
+            assert!(
+                (ks.f_beta - sim_ks.f_beta).abs() <= 0.03,
+                "{mode:?} kick mismatch: live={:.2} vs sim={:.2}",
+                ks.f_beta,
+                sim_ks.f_beta
+            );
+            assert!(
+                (ss.f_beta - sim_ss.f_beta).abs() <= 0.03,
+                "{mode:?} snare mismatch: live={:.2} vs sim={:.2}",
+                ss.f_beta,
+                sim_ss.f_beta
+            );
+            assert!(
+                ks.f_beta >= 0.90,
+                "{mode:?} kick F too low in live DspPipeline: {:.2}",
+                ks.f_beta
+            );
+            assert!(
+                ss.f_beta >= 0.70,
+                "{mode:?} snare F too low in live DspPipeline: {:.2}",
+                ss.f_beta
+            );
+        }
     }
 }

@@ -258,9 +258,16 @@ pub fn simulate_detectors(features: &[HopFeature], sr: f32, cfg: &Config) -> Sim
                 let mut n_kd = kd.clone();
                 let mut n_sd = sd.clone();
                 let mut n_rd = rd_eval.clone();
-                n_kd.threshold = cfg.detection.neural_thresh[0].clamp(0.10, 0.95);
-                n_sd.threshold = cfg.detection.neural_thresh[1].clamp(0.10, 0.95);
-                n_rd.threshold = cfg.detection.neural_thresh[2].clamp(0.10, 0.95);
+                for (det, thr) in [
+                    (&mut n_kd, cfg.detection.neural_thresh[0]),
+                    (&mut n_sd, cfg.detection.neural_thresh[1]),
+                    (&mut n_rd, cfg.detection.neural_thresh[2]),
+                ] {
+                    let t = thr.clamp(0.10, 0.95);
+                    det.threshold = t;
+                    det.hysteresis_enabled = true;
+                    det.hysteresis = (t * 0.25).min(0.08);
+                }
                 (
                     kick_det.process(if silenced { 0.0 } else { f.nn_kick }, &n_kd, hop_dt),
                     snare_det.process(if silenced { 0.0 } else { f.nn_snare }, &n_sd, hop_dt),
