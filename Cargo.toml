@@ -1,6 +1,6 @@
 [package]
 name = "bitbybeat"
-version = "1.4.1"
+version = "1.5.0"
 edition = "2021"
 description = "Конфигурируемый аудиоанализатор → OSC (порт TouchDesigner-прототипа Analysis 2.2)."
 license = "MIT"
