@@ -516,7 +516,11 @@ impl DspPipeline {
                 (self.spectrum.flux / self.flux_peak).clamp(0.0, 1.0)
             };
 
-            let sf = self.superflux.process_hop(&hop_buf, cfg.detection.kick_hi_hz);
+            let sf = self.superflux.process_hop_ex(
+                &hop_buf,
+                cfg.detection.kick_hi_hz,
+                cfg.detection.hpss_whitening,
+            );
 
             let (kick, snare, rythm, det_val, det_thr) = match cfg.detection.mode {
                 DetectorMode::ClassicRms => {

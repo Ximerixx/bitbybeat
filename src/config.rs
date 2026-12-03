@@ -443,6 +443,9 @@ pub struct DetectionCfg {
     pub live_tune_auto: bool,
     #[serde(default = "default_live_tune_interval_min")]
     pub live_tune_interval_min: f32,
+    /// Каузальный HPSS (отделение ударных от тянущихся нот) + спектральное отбеливание для SuperFlux.
+    #[serde(default = "default_true")]
+    pub hpss_whitening: bool,
 }
 
 fn default_silence_gate_db() -> f32 { -52.0 }
@@ -473,6 +476,7 @@ impl Default for DetectionCfg {
             pll_beat_phase: false,
             live_tune_auto: false,
             live_tune_interval_min: default_live_tune_interval_min(),
+            hpss_whitening: true,
         }
     }
 }
