@@ -438,6 +438,11 @@ pub struct DetectionCfg {
     /// Использовать непрерывную фазу BPM/PLL для `/beatPhase` (иначе 4-ступенчатая от `kick`).
     #[serde(default)]
     pub pll_beat_phase: bool,
+    /// Автоматически запускать Live Auto-Tune (10 с) каждые `live_tune_interval_min` минут.
+    #[serde(default)]
+    pub live_tune_auto: bool,
+    #[serde(default = "default_live_tune_interval_min")]
+    pub live_tune_interval_min: f32,
 }
 
 fn default_silence_gate_db() -> f32 { -52.0 }
@@ -449,6 +454,7 @@ fn default_kick_floor() -> f32 { 0.08 }
 fn default_snare_floor() -> f32 { 0.06 }
 fn default_rythm_floor() -> f32 { 0.06 }
 fn default_median_window_s() -> f32 { 0.65 }
+fn default_live_tune_interval_min() -> f32 { 5.0 }
 
 impl Default for DetectionCfg {
     fn default() -> Self {
@@ -465,6 +471,8 @@ impl Default for DetectionCfg {
             rythm_floor: default_rythm_floor(),
             median_window_s: default_median_window_s(),
             pll_beat_phase: false,
+            live_tune_auto: false,
+            live_tune_interval_min: default_live_tune_interval_min(),
         }
     }
 }

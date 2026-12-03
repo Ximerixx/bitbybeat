@@ -14,6 +14,7 @@ mod dsp;
 mod engine;
 mod gui;
 mod diag;
+mod live_tune;
 mod onset;
 mod osc;
 mod osc_map;

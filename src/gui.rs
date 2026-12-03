@@ -50,6 +50,10 @@ pub struct App {
     show_osc_channels: bool,
     show_poster: bool,
     calib_ui: crate::calib::ui::CalibUiState,
+    live_tune_started: Option<Instant>,
+    live_tune_worker: Option<std::sync::mpsc::Receiver<crate::live_tune::LiveTuneOutcome>>,
+    live_tune_last_auto: Instant,
+    live_tune_status: Option<String>,
     probe: Option<ProbeId>,
     probe_hist: ProbeHistory,
 }
@@ -91,6 +95,10 @@ impl App {
             show_osc_channels: false,
             show_poster: false,
             calib_ui: crate::calib::ui::CalibUiState::default(),
+            live_tune_started: None,
+            live_tune_worker: None,
+            live_tune_last_auto: Instant::now(),
+            live_tune_status: None,
             probe: None,
             probe_hist: ProbeHistory::new(),
         }
@@ -106,6 +114,67 @@ impl App {
 
     fn sync_host_edit(&mut self) {
         self.host_edit.clone_from(&self.cfg_edit.osc.host);
+    }
+
+    fn start_live_tune(&mut self) {
+        if self.live_tune_started.is_some()
+            || self.live_tune_worker.is_some()
+            || self.calib_ui.live.is_some()
+        {
+            return;
+        }
+        self.shared.calib_tap.start();
+        self.live_tune_started = Some(Instant::now());
+        self.live_tune_last_auto = Instant::now();
+        self.live_tune_status = Some("сбор живого звука (10 с)...".into());
+    }
+
+    fn poll_live_tune(&mut self) {
+        if let Some(rx) = &self.live_tune_worker {
+            if let Ok(outcome) = rx.try_recv() {
+                self.live_tune_worker = None;
+                self.live_tune_status = Some(outcome.summary.clone());
+                if let Some(mut updated) = outcome.updated {
+                    updated.detection.live_tune_auto = self.cfg_edit.detection.live_tune_auto;
+                    updated.detection.live_tune_interval_min =
+                        self.cfg_edit.detection.live_tune_interval_min;
+                    self.cfg_edit = updated;
+                    self.commit_config_only();
+                    diag::info("live_tune", outcome.summary);
+                } else {
+                    diag::info("live_tune", outcome.summary);
+                }
+            }
+        }
+
+        if let Some(t0) = self.live_tune_started {
+            if t0.elapsed().as_secs_f32() >= crate::live_tune::LIVE_TUNE_DURATION_S {
+                self.live_tune_started = None;
+                let (raw_mono, sr) = self.shared.calib_tap.stop_and_take();
+                let cfg_snap = self.cfg_edit.clone();
+                let (tx, rx) = std::sync::mpsc::channel();
+                self.live_tune_worker = Some(rx);
+                self.live_tune_status = Some("анализ окна...".into());
+                std::thread::spawn(move || {
+                    let res = crate::live_tune::analyze_live_window(&raw_mono, sr, &cfg_snap);
+                    let _ = tx.send(res);
+                });
+            }
+        } else if self.cfg_edit.detection.live_tune_auto
+            && self.live_tune_worker.is_none()
+            && self.calib_ui.live.is_none()
+        {
+            let interval_s =
+                self.cfg_edit.detection.live_tune_interval_min.clamp(1.0, 60.0) * 60.0;
+            if self.live_tune_last_auto.elapsed().as_secs_f32() >= interval_s {
+                self.live_tune_last_auto = Instant::now();
+                if self.display_metrics.raw_input_rms > 0.0005 {
+                    self.start_live_tune();
+                } else {
+                    self.live_tune_status = Some("авто-тюн: на входе тишина, пропуск".into());
+                }
+            }
+        }
     }
 
     fn commit_config_only(&mut self) {
@@ -517,6 +586,7 @@ impl eframe::App for App {
 
         let shared = self.shared.clone();
         self.handle_undo_input(ctx);
+        self.poll_live_tune();
         self.try_autosave();
 
         if let Some(msg) = shared.logs.take_osc_error_dialog() {
@@ -1145,6 +1215,45 @@ impl eframe::App for App {
                             );
                         }
                     });
+                    let mut trigger_live_tune = false;
+                    ui.horizontal(|ui| {
+                        let busy = self.live_tune_started.is_some()
+                            || self.live_tune_worker.is_some()
+                            || self.calib_ui.live.is_some();
+                        let btn_text = if let Some(t0) = self.live_tune_started {
+                            format!(
+                                "⏳ Лайв-тюн {:.1}/{:.0}с",
+                                t0.elapsed().as_secs_f32().min(crate::live_tune::LIVE_TUNE_DURATION_S),
+                                crate::live_tune::LIVE_TUNE_DURATION_S
+                            )
+                        } else if self.live_tune_worker.is_some() {
+                            "⚙ Анализ...".into()
+                        } else {
+                            "⚡ Лайв-тюн (10с)".into()
+                        };
+                        if ui
+                            .add_enabled(!busy, egui::Button::new(btn_text))
+                            .on_hover_text("подстроить гейн, Silence Gate и α/пол под текущий живой звук с пульта за 10 с без прерывания шоу")
+                            .clicked()
+                        {
+                            trigger_live_tune = true;
+                        }
+                        ui.checkbox(&mut det_cfg.live_tune_auto, "авто каждые")
+                            .on_hover_text("автоматически запускать 10-сек лайв-тюн с заданным интервалом");
+                        ui.add_enabled(
+                            det_cfg.live_tune_auto,
+                            egui::DragValue::new(&mut det_cfg.live_tune_interval_min)
+                                .range(1.0..=30.0)
+                                .speed(0.5)
+                                .suffix(" мин"),
+                        );
+                    });
+                    if let Some(st) = &self.live_tune_status {
+                        ui.weak(format!("  {st}"));
+                    }
+                    if trigger_live_tune {
+                        self.start_live_tune();
+                    }
                 }
                 let is_sf = self.cfg_edit.detection.mode == crate::config::DetectorMode::TransientSuperFlux;
                 if is_sf {
