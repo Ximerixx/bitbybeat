@@ -1183,6 +1183,11 @@ impl eframe::App for App {
                             crate::config::DetectorMode::TransientSuperFlux,
                             "Transient (SuperFlux)",
                         );
+                        ui.selectable_value(
+                            &mut det_cfg.mode,
+                            crate::config::DetectorMode::NeuralTcn,
+                            "Neural (TCN)",
+                        );
                         ui.separator();
                         ui.checkbox(&mut det_cfg.pll_beat_phase, "PLL /beatPhase")
                             .on_hover_text("гладкая непрерывная фаза 0..1 от BPM/PLL трекера (не замирает в ямах)");
@@ -1256,8 +1261,11 @@ impl eframe::App for App {
                     }
                 }
                 let is_sf = self.cfg_edit.detection.mode == crate::config::DetectorMode::TransientSuperFlux;
+                let is_nn = self.cfg_edit.detection.mode == crate::config::DetectorMode::NeuralTcn;
                 if is_sf {
                     ui.weak("SuperFlux (FFT 2048): kick=НЧ-транзиент, snare=пружина×Flatness−хэты, rythm=36 лог-полос. Порог = α × медиана + пол.");
+                } else if is_nn {
+                    ui.weak("Neural TCN (~55 КБ, чистый Rust): каузальная 1D-TCN предсказывает вероятности ударов Kick / Snare / Rythm (0..1).");
                 } else {
                     ui.weak("Classic: kick смотрит RMS low, snare - high, rythm - спектральный flux. Выход 0/1 идёт в OSC (/kick /snare /rythm) и в счётчики долей.");
                 }
@@ -1276,6 +1284,10 @@ impl eframe::App for App {
                                 .on_hover_text("множитель скользящей медианы ODF (выше — строже, меньше ложных)");
                             ui.add(egui::DragValue::new(floor).range(0.005..=1.0).speed(0.005).prefix("пол "))
                                 .on_hover_text("минимальный порог ODF в тихих местах");
+                        } else if is_nn {
+                            let p_thr = &mut self.cfg_edit.detection.neural_thresh[idx.min(2)];
+                            ui.add(egui::DragValue::new(p_thr).range(0.15..=0.95).speed(0.01).prefix("порог P "))
+                                .on_hover_text("порог вероятности TCN (0.15..0.95)");
                         } else {
                             ui.add_enabled(manual, egui::DragValue::new(&mut d.threshold).range(0.0..=100.0).speed(0.01).prefix("порог "))
                                 .on_hover_text(if idx == 2 {

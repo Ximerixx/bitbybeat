@@ -998,22 +998,83 @@ pub fn calibrate_from_recording(
 
     let sf_score = evaluate_all(&sf_feats, srf, &sf_cfg, manifest, body_start_s, stretch);
 
+    // ── Стадия 4C: быстрый подбор порогов для NeuralTcn и сравнение всех 3 режимов ──
+    let mut nn_cfg = sf_cfg.clone();
+    nn_cfg.detection.mode = crate::config::DetectorMode::NeuralTcn;
+    let optimize_nn_ch = |probs: &[f32], events: &[TrackEvent], trap_kinds: &[TrapKind], min_rt: f32| -> f32 {
+        let mut best_f = -1.0f32;
+        let mut best_t = 0.55f32;
+        let mut thrs = vec![0.55f32; probs.len()];
+        for ti in 0..15 {
+            let t = 0.25 + 0.65 * (ti as f32 / 14.0);
+            thrs.fill(t);
+            let hits = sim_single_detector(
+                probs,
+                &thrs,
+                &times_rel,
+                SingleDetParams {
+                    retrigger_s: min_rt,
+                    hyst_on: true,
+                    hyst: 0.08,
+                    hop_dt,
+                    body_dur_s: manifest.body_duration_s,
+                },
+            );
+            let sc = evaluate_channel(&hits, events, &manifest.traps, trap_kinds);
+            if sc.f_beta > best_f {
+                best_f = sc.f_beta;
+                best_t = t;
+            }
+        }
+        best_t
+    };
+    let nn_k: Vec<f32> = feats.iter().map(|f| f.nn_kick).collect();
+    let nn_s: Vec<f32> = feats.iter().map(|f| f.nn_snare).collect();
+    let nn_r: Vec<f32> = feats.iter().map(|f| f.nn_rythm).collect();
+    let nn_k_rt = min_kick_retrig.max(0.11);
+    let nn_s_rt = min_snare_retrig.max(0.11);
+    let nn_r_rt = 0.09f32;
+    nn_cfg.detection.neural_thresh = [
+        optimize_nn_ch(&nn_k, &manifest.kicks, &[TrapKind::SustainedSubBass, TrapKind::LoudMelodicBreak, TrapKind::Silence], nn_k_rt),
+        optimize_nn_ch(&nn_s, &manifest.snares, &[TrapKind::HiHatRollNoSnare, TrapKind::LoudMelodicBreak, TrapKind::Silence], nn_s_rt),
+        optimize_nn_ch(&nn_r, &manifest.rythms, &[TrapKind::Silence], nn_r_rt),
+    ];
+    for (idx, rt) in [(0usize, nn_k_rt), (1, nn_s_rt), (2, nn_r_rt)] {
+        if let Some(d) = nn_cfg.detectors.get_mut(idx) {
+            d.retrigger_s = rt;
+            d.hysteresis_enabled = true;
+            d.hysteresis = 0.08;
+        }
+    }
+    let nn_score = evaluate_all(&feats, srf, &nn_cfg, manifest, body_start_s, stretch);
+
     let total_metric = |sc: &Scorecard| sc.kick.f_beta + sc.snare.f_beta + 0.5 * sc.rythm.f_beta;
     let classic_tot = total_metric(&classic_score);
     let sf_tot = total_metric(&sf_score);
+    let nn_tot = total_metric(&nn_score);
 
-    let (final_cfg, after_score) = if sf_tot >= classic_tot - 0.02 {
+    let (final_cfg, after_score) = if nn_tot > sf_tot + 0.02 && nn_tot > classic_tot + 0.02 {
         notes.push(format!(
-            "Выбран режим Transient (SuperFlux + PLL): суммарный F={sf_tot:.2} против Classic F={classic_tot:.2} (kick α={ka:.1}, snare α={sa:.1}, Silence Gate {:.0} дБ).",
+            "Выбран режим Neural (TCN): суммарный F={nn_tot:.2} против SuperFlux F={sf_tot:.2} и Classic F={classic_tot:.2} (пороги P={:.2}/{:.2}/{:.2}).",
+            nn_cfg.detection.neural_thresh[0],
+            nn_cfg.detection.neural_thresh[1],
+            nn_cfg.detection.neural_thresh[2],
+        ));
+        (nn_cfg, nn_score)
+    } else if sf_tot >= classic_tot - 0.02 {
+        sf_cfg.detection.neural_thresh = nn_cfg.detection.neural_thresh;
+        notes.push(format!(
+            "Выбран режим Transient (SuperFlux + PLL): суммарный F={sf_tot:.2} против Classic F={classic_tot:.2} и Neural F={nn_tot:.2} (kick α={ka:.1}, snare α={sa:.1}, Silence Gate {:.0} дБ).",
             sf_cfg.detection.silence_gate_db
         ));
         (sf_cfg, sf_score)
     } else {
         // Сохраняем откалиброванные параметры SuperFlux внутри cfg.detection, чтобы при ручном переключении они уже были готовы!
         cfg.detection = sf_cfg.detection;
+        cfg.detection.neural_thresh = nn_cfg.detection.neural_thresh;
         cfg.detection.mode = crate::config::DetectorMode::ClassicRms;
         notes.push(format!(
-            "Выбран режим Classic (RMS): F={classic_tot:.2} против SuperFlux F={sf_tot:.2} (Silence Gate {:.0} дБ).",
+            "Выбран режим Classic (RMS): F={classic_tot:.2} против SuperFlux F={sf_tot:.2} и Neural F={nn_tot:.2} (Silence Gate {:.0} дБ).",
             cfg.detection.silence_gate_db
         ));
         (cfg, classic_score)

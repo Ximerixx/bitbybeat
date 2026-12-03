@@ -403,6 +403,8 @@ pub enum DetectorMode {
     ClassicRms,
     /// Транзиентный режим: FFT 2048 + Log-SuperFlux + Snare Spectral Flatness + скользящая медиана + 3-pt peak picking.
     TransientSuperFlux,
+    /// Нейросетевой режим: каузальная TCN (~55 КБ) на чистом Rust (`[p_kick, p_snare, p_rythm]`).
+    NeuralTcn,
 }
 
 /// Настройки современного детектора атак, Silence Gate и BPM/PLL-трекера.
@@ -443,6 +445,9 @@ pub struct DetectionCfg {
     pub live_tune_auto: bool,
     #[serde(default = "default_live_tune_interval_min")]
     pub live_tune_interval_min: f32,
+    /// Пороги вероятности (0..1) для режима `NeuralTcn` (`[kick, snare, rythm]`).
+    #[serde(default = "default_neural_thresh")]
+    pub neural_thresh: [f32; 3],
 }
 
 fn default_silence_gate_db() -> f32 { -52.0 }
@@ -455,6 +460,7 @@ fn default_snare_floor() -> f32 { 0.06 }
 fn default_rythm_floor() -> f32 { 0.06 }
 fn default_median_window_s() -> f32 { 0.65 }
 fn default_live_tune_interval_min() -> f32 { 5.0 }
+fn default_neural_thresh() -> [f32; 3] { [0.55, 0.55, 0.55] }
 
 impl Default for DetectionCfg {
     fn default() -> Self {
@@ -473,6 +479,7 @@ impl Default for DetectionCfg {
             pll_beat_phase: false,
             live_tune_auto: false,
             live_tune_interval_min: default_live_tune_interval_min(),
+            neural_thresh: default_neural_thresh(),
         }
     }
 }

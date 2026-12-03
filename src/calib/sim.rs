@@ -9,6 +9,7 @@ use crate::config::{BandCfg, Config, DetectorCfg, DetectorMode};
 use crate::control::Controller;
 use crate::detect::BeatDetector;
 use crate::dsp::{rms_power, BandBank, SmoothFilter, Spectrum};
+use crate::neural::NeuralTcnAnalyzer;
 use crate::onset::{MedianParams, MedianPeakDetector, SuperFluxAnalyzer};
 
 pub const SIM_HOP_SIZE: usize = 256;
@@ -34,6 +35,10 @@ pub struct HopFeature {
     pub sf_kick: f32,
     pub sf_snare: f32,
     pub sf_rythm: f32,
+    /// Вероятности каузальной нейросети `NeuralTcnAnalyzer` (0..1).
+    pub nn_kick: f32,
+    pub nn_snare: f32,
+    pub nn_rythm: f32,
 }
 
 /// Результат симуляции детекторов по всему буферу: времена фронтов `0 -> 1` (в секундах).
@@ -82,6 +87,7 @@ pub fn extract_hop_features(mono: &[f32], sr: f32, cfg: &Config) -> Vec<HopFeatu
     let mut bank = BandBank::new(&unit_bands, sr);
     let mut spectrum = Spectrum::new(SIM_FFT_SIZE);
     let mut superflux = SuperFluxAnalyzer::new(sr);
+    let mut neural = NeuralTcnAnalyzer::new(sr);
     let mut flux_peak = 1e-6f32;
     let mut hop_buf = [0.0f32; SIM_HOP_SIZE];
     let mut out = Vec::with_capacity(n_hops);
@@ -101,6 +107,7 @@ pub fn extract_hop_features(mono: &[f32], sr: f32, cfg: &Config) -> Vec<HopFeatu
         let (raw_brms, _) = bank.process_frame(&hop_buf, &unit_bands, [1.0; 3], false, hop_dt);
         spectrum.push_block(&hop_buf);
         let sf = superflux.process_hop(&hop_buf, cfg.detection.kick_hi_hz);
+        let nn = neural.process_hop(&hop_buf);
 
         flux_peak = (flux_peak * peak_decay).max(spectrum.flux).max(1e-6);
         let flux_norm = (spectrum.flux / flux_peak).clamp(0.0, 1.0);
@@ -115,6 +122,9 @@ pub fn extract_hop_features(mono: &[f32], sr: f32, cfg: &Config) -> Vec<HopFeatu
             sf_kick: sf.kick_odf,
             sf_snare: sf.snare_odf,
             sf_rythm: sf.rythm_odf,
+            nn_kick: nn.kick,
+            nn_snare: nn.snare,
+            nn_rythm: nn.rythm,
         });
     }
     out
@@ -238,6 +248,19 @@ pub fn simulate_detectors(features: &[HopFeature], sr: f32, cfg: &Config) -> Sim
                         hop_dt,
                         silenced,
                     ),
+                )
+            }
+            DetectorMode::NeuralTcn => {
+                let mut n_kd = kd.clone();
+                let mut n_sd = sd.clone();
+                let mut n_rd = rd_eval.clone();
+                n_kd.threshold = cfg.detection.neural_thresh[0].clamp(0.10, 0.95);
+                n_sd.threshold = cfg.detection.neural_thresh[1].clamp(0.10, 0.95);
+                n_rd.threshold = cfg.detection.neural_thresh[2].clamp(0.10, 0.95);
+                (
+                    kick_det.process(if silenced { 0.0 } else { f.nn_kick }, &n_kd, hop_dt),
+                    snare_det.process(if silenced { 0.0 } else { f.nn_snare }, &n_sd, hop_dt),
+                    rythm_det.process(if silenced { 0.0 } else { f.nn_rythm }, &n_rd, hop_dt),
                 )
             }
         };
