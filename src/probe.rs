@@ -614,13 +614,15 @@ pub fn poster(
             ui.weak("Плакат: только смотреть цепочку и крутить. ПКМ по блоку - график входа/выхода.");
             egui::ScrollArea::both().show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    dirty |= node(ui, "1. RMS входа", ProbeId::Corr, slot, |ui| {
-                        ui.label(format!("{:.4}", m.input_rms));
+                    dirty |= node(ui, "1. RMS входа (сырой)", ProbeId::InputGain, slot, |ui| {
+                        ui.label(format!("{:.4}", m.raw_input_rms));
                         false
                     });
                     ui.label("->");
                     dirty |= node(ui, "вход x", ProbeId::InputGain, slot, |ui| {
-                        gain_knobs(ui, &mut cfg.input_gain)
+                        let d = gain_knobs(ui, &mut cfg.input_gain);
+                        ui.label(format!("после: {:.4}", m.input_rms));
+                        d
                     });
                     ui.label("->");
                     dirty |= node(ui, "2. /dsprms", ProbeId::DspRms, slot, |ui| {
@@ -694,9 +696,34 @@ pub fn poster(
                     });
                 });
                 ui.separator();
+                let mode_name = match cfg.detection.mode {
+                    crate::config::DetectorMode::ClassicRms => "Classic (RMS)",
+                    crate::config::DetectorMode::TransientSuperFlux => {
+                        if cfg.detection.hpss_whitening {
+                            "Transient (SuperFlux + HPSS)"
+                        } else {
+                            "Transient (SuperFlux)"
+                        }
+                    }
+                    crate::config::DetectorMode::NeuralTcn => "Neural (TCN)",
+                };
+                let gate_txt = if cfg.detection.silence_gate_enabled {
+                    format!(
+                        "{:.0} дБ ({})",
+                        cfg.detection.silence_gate_db,
+                        if m.silenced { "ТИХО" } else { "ЗВУК" }
+                    )
+                } else {
+                    "выкл".into()
+                };
                 ui.label(format!(
-                    "OSC <-  low {:+.3}  mid {:+.3}  high {:+.3}   kick {:.0}  snare {:.0}",
-                    m.band_levels[0], m.band_levels[1], m.band_levels[2], m.kick.1, m.snare.1
+                    "Детектор: {mode_name}  |  Silence Gate: {gate_txt}  |  BPM: {:.1} (conf {:.0}%)",
+                    m.bpm,
+                    m.bpm_confidence * 100.0
+                ));
+                ui.label(format!(
+                    "OSC <-  low {:+.3}  mid {:+.3}  high {:+.3}   kick {:.0}  snare {:.0}  rythm {:.0}",
+                    m.band_levels[0], m.band_levels[1], m.band_levels[2], m.kick.1, m.snare.1, m.rythm.1
                 ));
             });
         });

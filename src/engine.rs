@@ -210,6 +210,7 @@ struct DspPipeline {
     kick_env: f32,
     snare_env: f32,
     rythm_env: f32,
+    prev_kick_trig: f32,
     held: HeldTickState,
 }
 
@@ -238,7 +239,11 @@ impl DspPipeline {
             kick_env: 0.0,
             snare_env: 0.0,
             rythm_env: 0.0,
-            held: HeldTickState::default(),
+            prev_kick_trig: 0.0,
+            held: HeldTickState {
+                bpm: 120.0,
+                ..HeldTickState::default()
+            },
         }
     }
 
@@ -251,6 +256,7 @@ impl DspPipeline {
         self.sf_kick.reset();
         self.sf_snare.reset();
         self.sf_rythm.reset();
+        self.prev_kick_trig = 0.0;
     }
 
     fn reset_on_audio_restart(&mut self, bands: &[crate::config::BandCfg], sample_rate: f32) {
@@ -268,12 +274,21 @@ impl DspPipeline {
         self.bpm_tracker.reset();
         self.kick_counts = CounterBank::default();
         self.snare_counts = CounterBank::default();
+        self.controller = Controller::default();
+        self.spectrum = Spectrum::new(FFT_SIZE);
+        self.fms_smooth = crate::dsp::SmoothFilter::default();
+        self.sms_smooth = crate::dsp::SmoothFilter::default();
         self.accum.clear();
+        self.flux_peak = 1e-6;
         self.silence_timer_s = 0.0;
         self.kick_env = 0.0;
         self.snare_env = 0.0;
         self.rythm_env = 0.0;
-        self.held = HeldTickState::default();
+        self.prev_kick_trig = 0.0;
+        self.held = HeldTickState {
+            bpm: 120.0,
+            ..HeldTickState::default()
+        };
     }
 
     fn step_tick(
@@ -315,15 +330,11 @@ impl DspPipeline {
                 sd.threshold = ctl.snare_thresh;
             }
 
-            let peak_decay = (-dt / 3.0).exp();
-            self.flux_peak = (self.flux_peak * peak_decay)
-                .max(self.spectrum.flux)
-                .max(1e-6);
-            let flux_norm = (self.spectrum.flux / self.flux_peak).clamp(0.0, 1.0);
+            let flux_norm = 0.0;
 
-            let kick = self.kick_det.process(brms[0], &kd, dt);
-            let snare = self.snare_det.process(brms[2], &sd, dt);
-            let rythm = self.rythm_det.process(flux_norm, &rd, dt);
+            let kick = self.kick_det.process(0.0, &kd, dt);
+            let snare = self.snare_det.process(0.0, &sd, dt);
+            let rythm = self.rythm_det.process(0.0, &rd, dt);
 
             let env_decay = (-dt / 0.12).exp();
             self.kick_env = (self.kick_env * env_decay).max(kick.1);
@@ -533,11 +544,15 @@ impl DspPipeline {
                 (self.spectrum.flux / self.flux_peak).clamp(0.0, 1.0)
             };
 
-            let sf = self.superflux.process_hop_ex(
-                &hop_buf,
-                cfg.detection.kick_hi_hz,
-                cfg.detection.hpss_whitening,
-            );
+            let sf = if cfg.detection.mode == DetectorMode::NeuralTcn {
+                Default::default()
+            } else {
+                self.superflux.process_hop_ex(
+                    &hop_buf,
+                    cfg.detection.kick_hi_hz,
+                    cfg.detection.hpss_whitening,
+                )
+            };
 
             let (kick, snare, rythm, det_val, det_thr) = match cfg.detection.mode {
                 DetectorMode::ClassicRms => {
@@ -640,8 +655,12 @@ impl DspPipeline {
             } else {
                 0.65 * sf.kick_odf + 0.35 * sf.rythm_odf
             };
+            // Важно: передаём только передний фронт удара, иначе trigger_hold (~40 мс = 8 хопов)
+            // прижимает PLL-фазу к 0.0 и тянет /bpm вниз к 70 BPM.
+            let kick_impulse = kick.1 > 0.5 && self.prev_kick_trig <= 0.5;
+            self.prev_kick_trig = kick.1;
             self.bpm_tracker
-                .step(combined_odf, kick.1 > 0.5, hop_dt, silenced);
+                .step(combined_odf, kick_impulse, hop_dt, silenced);
 
             self.kick_env = (self.kick_env * env_decay).max(kick.1);
             self.snare_env = (self.snare_env * env_decay).max(snare.0.max(snare.1));
@@ -799,7 +818,7 @@ fn run(shared: Arc<Shared>) {
 
     while shared.running.load(Ordering::Acquire) {
         let loop_start = Instant::now();
-        let cfg = shared.config.load();
+        let (mut cfg, mut cfg_version) = shared.config.load_with_version();
         let rate = cfg.compute_rate_hz.clamp(30.0, 480.0);
         let dt = 1.0 / rate;
         let deadline = if cfg.osc.phase.sync_timeline {
@@ -809,13 +828,20 @@ fn run(shared: Arc<Shared>) {
         };
 
         if shared.restart_audio.swap(false, Ordering::AcqRel) {
+            // Сначала закрываем старый поток, чтобы эксклюзивные драйверы (ALSA hw: / ASIO) не вернули EBUSY.
+            drop(audio.take());
+            drop(consumer.take());
             let (a, c, sr, err) = open_audio(&shared, sample_rate);
             audio = a;
             consumer = c;
             sample_rate = sr;
-            let rcfg = shared.config.load();
-            pipeline.reset_on_audio_restart(&rcfg.bands, sample_rate);
-            last_filter_key = band_filter_key(&rcfg.bands, sample_rate);
+            let (rcfg, rver) = shared.config.load_with_version();
+            cfg = rcfg;
+            cfg_version = rver;
+            pipeline.reset_on_audio_restart(&cfg.bands, sample_rate);
+            last_filter_key = band_filter_key(&cfg.bands, sample_rate);
+            last_det_mode = (cfg.detection.mode, cfg.detection.hpss_whitening);
+            last_cfg_version = cfg_version;
             trigger_state = TriggerState::default();
             shared.timeline.reset();
             diag::debug(
@@ -826,7 +852,6 @@ fn run(shared: Arc<Shared>) {
             diag::info("engine", "аудио перезапущено");
         }
 
-        let cfg_version = shared.config.version();
         if cfg_version != last_cfg_version {
             warn_incomplete_config(&cfg);
             let filter_key = band_filter_key(&cfg.bands, sample_rate);

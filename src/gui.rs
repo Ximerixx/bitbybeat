@@ -130,19 +130,52 @@ impl App {
     }
 
     fn poll_live_tune(&mut self) {
+        if self.calib_ui.live.is_some() && self.live_tune_started.is_some() {
+            self.live_tune_started = None;
+            self.shared.calib_tap.stop();
+            self.live_tune_status = Some("отменено: запущена калибровка".into());
+        }
         if let Some(rx) = &self.live_tune_worker {
-            if let Ok(outcome) = rx.try_recv() {
-                self.live_tune_worker = None;
-                self.live_tune_status = Some(outcome.summary.clone());
-                if let Some(mut updated) = outcome.updated {
-                    updated.detection.live_tune_auto = self.cfg_edit.detection.live_tune_auto;
-                    updated.detection.live_tune_interval_min =
-                        self.cfg_edit.detection.live_tune_interval_min;
-                    self.cfg_edit = updated;
-                    self.commit_config_only();
-                    diag::info("live_tune", outcome.summary);
-                } else {
-                    diag::info("live_tune", outcome.summary);
+            match rx.try_recv() {
+                Ok(outcome) => {
+                    self.live_tune_worker = None;
+                    self.live_tune_status = Some(outcome.summary.clone());
+                    if let Some(updated) = outcome.updated {
+                        let prev = self.cfg_edit.clone();
+                        self.cfg_edit.input_gain.gain = updated.input_gain.gain;
+                        self.cfg_edit.detection.silence_gate_enabled =
+                            updated.detection.silence_gate_enabled;
+                        self.cfg_edit.detection.silence_gate_db =
+                            updated.detection.silence_gate_db;
+                        self.cfg_edit.detection.kick_hi_hz = updated.detection.kick_hi_hz;
+                        self.cfg_edit.detection.kick_alpha = updated.detection.kick_alpha;
+                        self.cfg_edit.detection.kick_floor = updated.detection.kick_floor;
+                        self.cfg_edit.detection.snare_alpha = updated.detection.snare_alpha;
+                        self.cfg_edit.detection.snare_floor = updated.detection.snare_floor;
+                        self.cfg_edit.detection.rythm_alpha = updated.detection.rythm_alpha;
+                        self.cfg_edit.detection.rythm_floor = updated.detection.rythm_floor;
+                        self.cfg_edit.detection.neural_thresh = updated.detection.neural_thresh;
+                        if let (Some(dst), Some(src)) =
+                            (self.cfg_edit.bands.get_mut(0), updated.bands.first())
+                        {
+                            dst.pregain = src.pregain;
+                        }
+                        if let (Some(dst), Some(src)) =
+                            (self.cfg_edit.bands.get_mut(2), updated.bands.get(2))
+                        {
+                            dst.pregain = src.pregain;
+                        }
+                        self.undo.record_change(prev, &self.cfg_edit);
+                        self.commit_config_only();
+                        diag::info("live_tune", outcome.summary);
+                    } else {
+                        diag::info("live_tune", outcome.summary);
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.live_tune_worker = None;
+                    self.live_tune_status = Some("ошибка потока анализа".into());
                 }
             }
         }
@@ -220,8 +253,8 @@ impl App {
             diag::warn("app", format!("autosave: {e}"));
         } else {
             diag::info("app", format!("autosave -> {}", path.display()));
-            self.autosave_timer = Instant::now();
         }
+        self.autosave_timer = Instant::now();
     }
 
     fn handle_undo_input(&mut self, ctx: &egui::Context) {
@@ -232,14 +265,22 @@ impl App {
             self.undo.on_pointer_released(&self.cfg_edit);
         }
         if !ctx.wants_keyboard_input() {
-            if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Z)) {
+            let redo_pressed = ctx.input(|i| {
+                i.modifiers.command
+                    && (i.key_pressed(egui::Key::Y)
+                        || (i.modifiers.shift && i.key_pressed(egui::Key::Z)))
+            });
+            let undo_pressed = ctx.input(|i| {
+                i.modifiers.command && !i.modifiers.shift && i.key_pressed(egui::Key::Z)
+            });
+            if undo_pressed {
                 if let Some(prev) = self.undo.undo(&self.cfg_edit) {
                     self.cfg_edit = prev;
                     self.sync_host_edit();
                     self.commit_config_only();
                 }
             }
-            if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Y)) {
+            if redo_pressed {
                 if let Some(next) = self.undo.redo(&self.cfg_edit) {
                     self.cfg_edit = next;
                     self.sync_host_edit();
@@ -581,12 +622,15 @@ impl eframe::App for App {
             let vp = i.viewport();
             (vp.focused, vp.minimized)
         });
-        let period = repaint_period_s(focused, minimized, self.cfg_edit.gui_rate_hz);
+        let period = if self.live_tune_started.is_some() || self.live_tune_worker.is_some() {
+            repaint_period_s(focused, minimized, self.cfg_edit.gui_rate_hz).min(0.1)
+        } else {
+            repaint_period_s(focused, minimized, self.cfg_edit.gui_rate_hz)
+        };
         ctx.request_repaint_after(std::time::Duration::from_secs_f32(period));
 
         let shared = self.shared.clone();
         self.handle_undo_input(ctx);
-        self.poll_live_tune();
         self.try_autosave();
 
         if let Some(msg) = shared.logs.take_osc_error_dialog() {
@@ -652,6 +696,7 @@ impl eframe::App for App {
         }
 
         shared.metrics.copy_latest(&mut self.display_metrics);
+        self.poll_live_tune();
         let m = self.display_metrics.clone();
         self.probe_hist.push(&self.display_metrics);
         let mut probe_hit: Option<ProbeId> = None;
@@ -860,7 +905,11 @@ impl eframe::App for App {
                         self.devices = audio::list_input_devices();
                         self.pw_nodes = audio::list_pipewire_nodes();
                         self.pulse_sources = audio::list_pulse_sources();
-                        if cfg.input.prefer_monitor && cfg.input.pulse_source.is_none() {
+                        if cfg.input.source == crate::config::Source::Device
+                            && cfg.input.prefer_monitor
+                            && cfg.input.device.is_none()
+                            && cfg.input.pulse_source.is_none()
+                        {
                             if let Some(mon) = self.pulse_sources.iter().find(|s| s.is_monitor) {
                                 cfg.input.pulse_source = Some(mon.name.clone());
                             }
@@ -1157,7 +1206,7 @@ impl eframe::App for App {
                                     .on_hover_text("крутизна фильтра, дБ/октава: круче - меньше соседних частот");
                                 ui.add(egui::DragValue::new(&mut b.resonance).range(0.1..=20.0).speed(0.01).prefix("Q "))
                                     .on_hover_text("горбик на частоте среза");
-                                ui.add(egui::Slider::new(&mut b.pregain, 0.0..=8.0).text("до порога x"))
+                                ui.add(egui::Slider::new(&mut b.pregain, 0.0..=16.0).text("до порога x"))
                                     .on_hover_text("умножает RMS полосы до вычитания порога. Mid/high обычно выше, чтобы слабый RMS дотягивал");
                                 ui.add(egui::Slider::new(&mut b.threshold, 0.0..=1.0).text("порог тишины"))
                                     .on_hover_text("вычитается из RMS. Ниже порога уровень полосы = 0");
@@ -1298,7 +1347,7 @@ impl eframe::App for App {
                             };
                             ui.add(egui::DragValue::new(alpha).range(1.0..=6.0).speed(0.05).prefix("α "))
                                 .on_hover_text("множитель скользящей медианы ODF (выше — строже, меньше ложных)");
-                            ui.add(egui::DragValue::new(floor).range(0.005..=1.0).speed(0.005).prefix("пол "))
+                            ui.add(egui::DragValue::new(floor).range(0.005..=1.5).speed(0.005).prefix("пол "))
                                 .on_hover_text("минимальный порог ODF в тихих местах");
                         } else if is_nn {
                             let p_thr = &mut self.cfg_edit.detection.neural_thresh[idx.min(2)];
@@ -1316,10 +1365,21 @@ impl eframe::App for App {
                             .on_hover_text("после импульса столько секунд новый удар игнорируется");
                     });
                     ui.horizontal(|ui| {
-                        ui.checkbox(&mut d.hysteresis_enabled, "гистерезис")
-                            .on_hover_text("gate гаснет не на том же пороге, а ниже на d - меньше дрожи на границе");
+                        let hyst_applicable = !is_sf && !is_nn;
+                        let hyst_tip = if is_sf {
+                            "в режиме SuperFlux не используется (скользящая медиана сама подавляет дребезг)"
+                        } else if is_nn {
+                            "в режиме Neural TCN гистерезис рассчитывается автоматически (0.25·P)"
+                        } else {
+                            "gate гаснет не на том же пороге, а ниже на d - меньше дрожи на границе"
+                        };
                         ui.add_enabled(
-                            d.hysteresis_enabled,
+                            hyst_applicable,
+                            egui::Checkbox::new(&mut d.hysteresis_enabled, "гистерезис"),
+                        )
+                        .on_hover_text(hyst_tip);
+                        ui.add_enabled(
+                            hyst_applicable && d.hysteresis_enabled,
                             egui::DragValue::new(&mut d.hysteresis).range(0.0..=1.0).speed(0.005).prefix("d "),
                         )
                         .on_hover_text("gate выключается при уровне < порог - d");

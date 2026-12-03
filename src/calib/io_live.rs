@@ -708,10 +708,17 @@ fn run_live_calibration(
         CalibInputChoice::CurrentEngine => {
             let mut m = crate::shared::Metrics::default();
             shared.metrics.copy_latest(&mut m);
+            let is_non_cpal_or_special = req.base_config.input.source == crate::config::Source::File
+                || req.base_config.input.pulse_source.is_some()
+                || m.device_name.starts_with("pulse:")
+                || m.device_name.starts_with("pw:")
+                || m.device_name.starts_with("jack:")
+                || m.device_name.starts_with("asio:")
+                || m.device_name.starts_with("loopback:")
+                || m.device_name.starts_with("file:");
             let use_multi = req.auto_channel_scan
                 && req.mode == CalibMode::MixerLine
-                && req.base_config.input.pulse_source.is_none()
-                && !m.device_name.starts_with("pulse:");
+                && !is_non_cpal_or_special;
             if use_multi {
                 match MultiChannelCapture::open(req.base_config.input.device.as_deref()) {
                     Ok(cap) if cap.channels > 1 => {

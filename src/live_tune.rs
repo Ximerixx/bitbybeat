@@ -153,17 +153,6 @@ fn estimate_kick_hi_hz(raw_mono: &[f32], sr: f32, prev_hz: f32) -> f32 {
     let b_hi = ((240.0 / bin_hz).round() as usize).min(N / 2);
 
     let mut hop_centroids = Vec::new();
-    for chunk in raw_mono.chunks_exact(N / 2) {
-        if chunk.len() < N / 2 {
-            break;
-        }
-        let r = rms_power(chunk);
-        if r < 0.005 {
-            continue;
-        }
-        // Копируем в окно с нулевым дополнением/повтором не нужно: берём полноценные окна N
-        let _ = r;
-    }
     for win_chunk in raw_mono.chunks_exact(N) {
         for i in 0..N {
             buf_in[i] = win_chunk[i] * win[i];
@@ -195,6 +184,13 @@ fn estimate_kick_hi_hz(raw_mono: &[f32], sr: f32, prev_hz: f32) -> f32 {
 
 /// Проанализировать записанное живое окно (`raw_mono`) и сформировать безопасный патч `Config`.
 pub fn analyze_live_window(raw_mono: &[f32], sr: f32, current_cfg: &Config) -> LiveTuneOutcome {
+    let sr = sr.max(8000.0);
+    let max_samples = (sr * LIVE_TUNE_DURATION_S) as usize;
+    let raw_mono = if raw_mono.len() > max_samples {
+        &raw_mono[raw_mono.len() - max_samples..]
+    } else {
+        raw_mono
+    };
     let min_samples = (sr * 2.5) as usize;
     if raw_mono.len() < min_samples {
         return LiveTuneOutcome {

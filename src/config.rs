@@ -570,6 +570,11 @@ impl Config {
         Ok(ron::from_str(&s)?)
     }
     pub fn save_ron(&self, path: &str) -> anyhow::Result<()> {
+        if let Some(parent) = std::path::Path::new(path).parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
         let s = ron::ser::to_string_pretty(self, ron::ser::PrettyConfig::default())?;
         std::fs::write(path, s)?;
         Ok(())

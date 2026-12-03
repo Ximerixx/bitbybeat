@@ -420,7 +420,7 @@ fn parse_single_pw_node(block: &str) -> Option<PipeWireNode> {
 /// Похоже ли имя на monitor/loopback-источник.
 pub fn is_monitor(name: &str) -> bool {
     let n = name.to_lowercase();
-    n.contains("monitor") || n.contains("loopback")
+    n.contains("monitor") || n.contains("loopback") || n.starts_with(PIPEWIRE_SINK_PREFIX)
 }
 
 /// PulseAudio-источник (в т.ч. `.monitor` выходных устройств).
@@ -783,7 +783,7 @@ impl AudioInput {
         // Узнаём реальное число каналов узла из pw-dump (для XR18 будет 18, для обычных 2).
         let ch: usize = list_pipewire_nodes()
             .into_iter()
-            .find(|n| n.node_name == target)
+            .find(|n| n.config_key == spec)
             .map(|n| n.channels as usize)
             .unwrap_or(2)
             .clamp(1, 32);
@@ -1000,6 +1000,15 @@ impl AudioInput {
             }
             cpal::SampleFormat::I32 => {
                 build_mapped_input_stream(&device, config, ch, picks, producer, i32_to_f32, err_fn)?
+            }
+            cpal::SampleFormat::U32 => {
+                build_mapped_input_stream(&device, config, ch, picks, producer, |s: u32| cpal::Sample::to_sample::<f32>(s), err_fn)?
+            }
+            cpal::SampleFormat::I24 => {
+                build_mapped_input_stream(&device, config, ch, picks, producer, |s: cpal::I24| cpal::Sample::to_sample::<f32>(s), err_fn)?
+            }
+            cpal::SampleFormat::U24 => {
+                build_mapped_input_stream(&device, config, ch, picks, producer, |s: cpal::U24| cpal::Sample::to_sample::<f32>(s), err_fn)?
             }
             cpal::SampleFormat::I16 => {
                 build_mapped_input_stream(&device, config, ch, picks, producer, i16_to_f32, err_fn)?

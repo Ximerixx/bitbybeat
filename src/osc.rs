@@ -26,13 +26,15 @@ impl OscSender {
         let addr = resolve(&cfg.host, cfg.port)?;
         match cfg.transport {
             crate::config::OscTransport::Udp => {
-                let socket = UdpSocket::bind("0.0.0.0:0").context("OSC UDP bind")?;
+                let bind_addr = if addr.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
+                let socket = UdpSocket::bind(bind_addr).context("OSC UDP bind")?;
                 Ok(Self {
                     transport: Transport::Udp { socket, dest: addr },
                 })
             }
             crate::config::OscTransport::Tcp => {
-                let stream = TcpStream::connect(addr).context("OSC TCP connect")?;
+                let stream = TcpStream::connect_timeout(&addr, Duration::from_millis(800))
+                    .context("OSC TCP connect")?;
                 if let Err(e) = stream.set_nodelay(true) {
                     // Не фатально: соединение работает, но пакеты могут буферизоваться Nagle.
                     diag::warn("osc", format!("tcp set_nodelay failed: {e}"));
@@ -178,9 +180,12 @@ fn build_bundle_packets(
             && phase_cfg.quantize_triggers
             && !phase_cfg.immediate_triggers
         {
-            let q = quantize_phase(p.phase, phase_cfg.phase_grid);
-            let cur = quantize_phase(snapshot.beat_phase, phase_cfg.phase_grid);
-            if (q - cur).abs() > phase_cfg.phase_grid * 0.51 {
+            let g = phase_cfg.phase_grid.clamp(0.01, 1.0);
+            let q = quantize_phase(p.phase, g);
+            let cur = quantize_phase(snapshot.beat_phase, g);
+            let diff = (q - cur).abs();
+            let circ_diff = diff.min(1.0 - diff);
+            if circ_diff > g * 0.51 {
                 return true;
             }
         }
@@ -308,6 +313,8 @@ fn run(shared: Arc<Shared>) {
                         }
                     }
                 }
+            } else {
+                let _ = shared.trigger_queue.drain();
             }
 
             let mut drop_sender = false;

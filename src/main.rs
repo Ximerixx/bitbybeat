@@ -115,7 +115,7 @@ fn main() -> eframe::Result<()> {
         println!("== pulse sources (pactl) ==");
         for s in audio::list_pulse_sources() {
             let tag = if s.is_monitor { " [monitor]" } else { "" };
-            println!("  {}  ({}){}", s.name, s.label(), tag);
+            println!("  pulse:{}  ({}){}", s.name, s.label(), tag);
         }
         return Ok(());
     }

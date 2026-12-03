@@ -341,7 +341,10 @@ pub fn calib_input_picker_ui(
                     );
                 }
             }
-            let hw_devs: Vec<&DeviceInfo> = devices.iter().filter(|d| !d.is_loopback).collect();
+            let hw_devs: Vec<&DeviceInfo> = devices
+                .iter()
+                .filter(|d| !d.is_loopback && !audio::is_jack_name(&d.name) && !audio::is_asio_name(&d.name))
+                .collect();
             if !hw_devs.is_empty() {
                 ui.separator();
                 ui.weak("— CPAL (ALSA / WASAPI — для XR18 18ch) —");

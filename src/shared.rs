@@ -287,6 +287,13 @@ impl ConfigHandle {
         Arc::clone(&read_or_recover(&self.inner, "config_inner"))
     }
 
+    /// Атомарно прочитать текущий `Arc<Config>` и его `version` под одной read-блокировкой.
+    pub fn load_with_version(&self) -> (Arc<Config>, u64) {
+        let g = read_or_recover(&self.inner, "config_inner");
+        let v = self.version.load(Ordering::Acquire);
+        (Arc::clone(&g), v)
+    }
+
     pub fn store(&self, config: Config) {
         *write_or_recover(&self.inner, "config_inner") = Arc::new(config);
         self.version.fetch_add(1, Ordering::Release);

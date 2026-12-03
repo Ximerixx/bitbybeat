@@ -131,9 +131,9 @@ if [[ "$BUMP" != "none" ]]; then
     exit 1
   fi
   sed -i -E "0,/^version = \".*\"/s//version = \"${NEXT_VER}\"/" Cargo.toml
-  cargo check --offline --quiet >/dev/null 2>&1 || true
+  cargo update -p bitbybeat --offline --quiet >/dev/null 2>&1 || cargo check --offline --quiet >/dev/null 2>&1 || true
   git add Cargo.toml
-  if ! git diff --cached --quiet Cargo.lock 2>/dev/null; then
+  if ! git diff --quiet Cargo.lock 2>/dev/null; then
     git add Cargo.lock
   fi
   git commit -m "chore(release): bump version to ${TAG}"
